@@ -43,8 +43,8 @@ mode: forward
 domain: www.example.com
 http: true
 https: true
-cert_file: /etc/iris/certs/www.example.com.crt
-key_file: /etc/iris/certs/www.example.com.key
+cert_file: /etc/iris/certs/www.example.com.crt  # 可为 fullchain：leaf 在前，中间证书随后
+key_file: /etc/iris/certs/www.example.com.key   # 必须为 PKCS#8（BEGIN PRIVATE KEY）
 backends:
   - addr: 10.0.0.5:8080
     weight: 3
@@ -132,6 +132,8 @@ openstack_env: prod
 ```
 
 访问 `http(s)://rent.do.top/INS001_8080/api` 会剥离 `/{instance}_{port}` 前缀，转发到实例 `INS001` 的 `8080` 端口，上游路径为 `/api`；`/INS001_8080/` 转发为 `/`。实例名与 UUID 均可用（`/8-4-4-4-12_8080/`）。
+
+`cert_file` 可直接使用 **fullchain PEM**：第一张为站点证书，其余按顺序为中间证书（根证书可选），代理会在握手中发送整条链；`key_file` 必须为 PKCS#8（`BEGIN PRIVATE KEY`）。
 
 ### 防火墙 role 示例
 

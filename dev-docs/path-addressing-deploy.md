@@ -37,7 +37,7 @@ http(s)://{base_domain}/{instance_name|instance_uuid}_{port}/...
 1. **DNS**：为 `base_domain` 配置精确记录即可（A、AAAA 或 CNAME），无需 `*.base_domain`。
 2. **OpenStack 环境文件**：`<config-root>/openstack/<env>.yaml`，包含 Keystone/Nova 与认证配置；站点通过 `openstack_env` 引用。
 3. **防火墙目录**：`firewall_dir` 必填且目录必须存在；目录内按实例名或 UUID 放置 `<instance>.role`。
-4. **TLS 证书（仅 HTTPS）**：`cert_file`/`key_file` 必须能通过 SNI `base_domain` 的校验；**精确域名证书即可，不需要通配证书**。
+4. **TLS 证书（仅 HTTPS）**：`cert_file`/`key_file` 必须能通过 SNI `base_domain` 的校验；**精确域名证书即可，不需要通配证书**。`cert_file` 可为 fullchain PEM（leaf 在前，中间证书随后），代理会发送整条链；`key_file` 必须为 PKCS#8（`BEGIN PRIVATE KEY`）。
 5. **实例侧服务**：实例安全组/系统防火墙需允许 Iris 访问目标 `{port}`；Iris 只负责 HTTP 反向代理，不建立 SSH 隧道。
 
 ## 3. 站点配置
@@ -75,6 +75,8 @@ openstack_env: prod
 证书要求：
 
 - 证书 SAN/CN 覆盖 `rent.do.top`；`addressing: path` 不需要 `*.rent.do.top`。
+- `cert_file` 推荐使用 fullchain PEM：第一张为 `rent.do.top` 站点证书，其余按顺序为中间证书（根证书可选）；Iris 会发送整条链，单证书文件行为不变。
+- `key_file` 必须为 PKCS#8（`BEGIN PRIVATE KEY`），不支持 PKCS#1（`BEGIN RSA PRIVATE KEY`）。
 - 如同时保留 subdomain 站点，则该站点仍需自己的通配证书；两种模式可在不同 `base_domain` 上并存。
 - 同一 `base_domain` 不能同时配置 path 与 subdomain 两个站点；配置校验会拒绝重复/重叠的 `base_domain`。
 
@@ -117,14 +119,20 @@ allowed_ports: [8080, 8443]
 
 - `addressing: path` 的 HTTPS 站点把证书注册到 `base_domain` 的**精确 SNI**；握手时直接使用该证书。
 - `addressing: subdomain` 仍注册为 `*.base_domain`，需要通配证书。
-- 证书轮换流程不变：替换文件后 `systemctl reload iris`，新握手立即使用新证书；失败则保持旧证书和旧配置。
+- `cert_file` 可以是 fullchain PEM：第一个证书是站点叶子证书，后续证书按 PEM 顺序作为中间证书随握手发送；根证书可包含也可省略。只含一张证书时行为与旧版一致（不发送额外链）。
+- 证书轮换流程不变：替换 fullchain/私钥文件后 `systemctl reload iris`，新握手立即使用新证书与完整链；失败则保持旧证书和旧配置。私钥必须是 PKCS#8（`BEGIN PRIVATE KEY`）。
 - SNI 无匹配证书 → TLS 握手失败；TLS 已建立但 Host 命中 `https: false` 的站点，或 Host 与 SNI 不属于同一站点 → HTTP **421**。
 
-检查证书：
+检查证书与链：
 
 ```bash
+# 证书主体与 SAN
 openssl s_client -connect 127.0.0.1:443 -servername rent.do.top \
   </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName
+
+# 实际发送的证书张数（fullchain 应 >= 2；叶子 + 中间证书）
+openssl s_client -connect 127.0.0.1:443 -servername rent.do.top -showcerts \
+  </dev/null 2>/dev/null | grep -c 'BEGIN CERTIFICATE'
 ```
 
 ## 6. 前置反向代理 / CDN 注意事项

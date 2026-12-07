@@ -35,7 +35,7 @@ config/
 | `https` | 布尔 | 是 | 是否启用 HTTPS（443 端口） |
 | `listen.http_port` / `listen.https_port` | int | 否 | v1 不接受：监听固定共享 `0.0.0.0:80`/`0.0.0.0:443`（design.md §4.1；测试换端口在 main 装配层进行，不进配置） |
 
-`https: true` 时必须提供 `cert_file` + `key_file`（PEM）。证书由共享 443 监听器按 SNI 选择（见 `design.md` §4.2）。
+`https: true` 时必须提供 `cert_file` + `key_file`。`cert_file` 为 PEM 证书链：第一张是站点证书（leaf），其后按顺序为中间证书（根证书可选）；Iris 会在 TLS 握手中发送整条链，单证书文件行为不变。`key_file` 必须为 PKCS#8（`BEGIN PRIVATE KEY`）。证书由共享 443 监听器按 SNI 选择（见 `design.md` §4.2）。
 
 ## 3. forward（基础转发）站点
 

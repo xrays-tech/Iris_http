@@ -21,7 +21,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use openssl::pkey::{PKey, Private};
@@ -54,6 +54,8 @@ pub fn normalize_sni(sni: &str) -> String {
 /// the one the request `Host` routes to (`proxy.rs` 421 check).
 pub struct CertKey {
     cert: X509,
+    /// Intermediate certificates following the leaf, in PEM order.
+    chain: Vec<X509>,
     key: PKey<Private>,
     site: String,
 }
@@ -78,14 +80,23 @@ impl CertKey {
         let key_pem = std::fs::read(key_path)
             .with_context(|| format!("site '{site}': reading key_file '{}'", key_path.display()))?;
 
-        let cert = X509::from_pem(&cert_pem).with_context(|| {
+        let mut certs = X509::stack_from_pem(&cert_pem).with_context(|| {
             format!("site '{site}': parsing cert_file '{}'", cert_path.display())
         })?;
+        if certs.is_empty() {
+            bail!(
+                "site '{site}': cert_file '{}' contains no certificate",
+                cert_path.display()
+            );
+        }
+        let cert = certs.remove(0);
+        let chain = certs;
         let key = PKey::private_key_from_pem(&key_pem)
             .with_context(|| format!("site '{site}': parsing key_file '{}'", key_path.display()))?;
 
         Ok(Self {
             cert,
+            chain,
             key,
             site: site.to_owned(),
         })
@@ -278,6 +289,15 @@ impl TlsAccept for SniCertSource {
             tracing::warn!(sni = %sni, error = %err, "failed to install certificate for SNI");
             return;
         }
+        for chain_cert in &cert.chain {
+            if let Err(err) = ext::ssl_add_chain_cert(ssl, chain_cert) {
+                tracing::warn!(
+                    sni = %sni,
+                    error = %err,
+                    "failed to append chain certificate for SNI"
+                );
+            }
+        }
         if let Err(err) = ext::ssl_use_private_key(ssl, &cert.key) {
             tracing::warn!(sni = %sni, error = %err, "failed to install private key for SNI");
         }
@@ -300,7 +320,7 @@ mod tests {
 
     use std::collections::HashMap;
     use std::net::SocketAddr;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use crate::config::{Addressing, Backend, BackendTarget, ForwardSite, LbMode, OpenStackSite};
 
@@ -308,6 +328,8 @@ mod tests {
     const WWW_KEY: &str = "tests/fixtures/certs/www.example.com.key";
     const RENT_CERT: &str = "tests/fixtures/certs/rent.do.top.crt";
     const RENT_KEY: &str = "tests/fixtures/certs/rent.do.top.key";
+    const PATH_CERT: &str = "tests/fixtures/certs/path.test.crt";
+    const PATH_KEY: &str = "tests/fixtures/certs/path.test.key";
 
     fn forward_site(name: &str, domain: &str, https: bool) -> ForwardSite {
         ForwardSite {
@@ -430,6 +452,36 @@ mod tests {
         // `www.rent.do.top` is both an exact domain and a wildcard subdomain.
         let cert = m.lookup("www.rent.do.top").expect("hit");
         assert_eq!(cert.site(), "exact");
+    }
+
+    // ----- CertKey::load -----
+
+    #[test]
+    fn load_fullchain_keeps_intermediates_in_pem_order() {
+        let cert = CertKey::load(
+            Some(Path::new(PATH_CERT)),
+            Some(Path::new(PATH_KEY)),
+            "path",
+        )
+        .expect("fullchain loads");
+
+        assert_eq!(cert.site(), "path");
+        assert_eq!(cert.chain.len(), 1, "leaf + one intermediate expected");
+        let chain_subject = cert.chain[0]
+            .subject_name()
+            .entries()
+            .next()
+            .and_then(|entry| entry.data().to_string().ok())
+            .map(|value| value.to_string());
+        assert_eq!(chain_subject.as_deref(), Some("Iris Test Intermediate CA"));
+    }
+
+    #[test]
+    fn load_single_certificate_has_empty_chain() {
+        let cert = CertKey::load(Some(Path::new(WWW_CERT)), Some(Path::new(WWW_KEY)), "www")
+            .expect("single certificate loads");
+
+        assert!(cert.chain.is_empty());
     }
 
     // ----- from_sites -----

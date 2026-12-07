@@ -83,8 +83,8 @@ base_domain: $BASE
 addressing: path
 http: true
 https: true
-cert_file: tests/fixtures/certs/rent.do.top.crt
-key_file: tests/fixtures/certs/rent.do.top.key
+cert_file: tests/fixtures/certs/path.test.crt
+key_file: tests/fixtures/certs/path.test.key
 firewall_dir: $FW_DIR
 openstack_env: prod
 YAML
@@ -243,7 +243,16 @@ assert_status "/missing_${UP}/" "404"
 
 echo
 echo "=== phase 3: HTTPS exact-base certificate + path rewrite ==="
-hdrs="$(curl -skS -D - -o /dev/null --max-time 20 \
+chain_count="$(openssl s_client -connect "127.0.0.1:${TLS_PORT}" -servername "$BASE" \
+  -showcerts </dev/null 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
+printf '    %-54s %s certificate(s)\n' "TLS chain for $BASE" "$chain_count"
+if [ "$chain_count" -lt 2 ]; then
+  echo "ASSERT FAIL: TLS handshake must serve leaf + intermediate, got $chain_count certificate(s)"
+  exit 1
+fi
+
+hdrs="$(curl -sS -D - -o /dev/null --max-time 20 \
+  --cacert tests/fixtures/certs/path.test.root.crt \
   --connect-to "${BASE}:443:127.0.0.1:${TLS_PORT}" \
   "https://${BASE}/web_${UP}/api?tls=1" 2>/dev/null || true)"
 code="$(printf '%s\n' "$hdrs" | tr -d '\r' | awk 'NR==1{print $2}')"
