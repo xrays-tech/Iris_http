@@ -91,7 +91,7 @@ TLS 证书在进程内维护（`SniCertSource` 读共享快照），**执行 `ir
 
 规则提醒：
 
-- forward HTTPS 站点证书按**精确域名**匹配；openstack HTTPS 站点的 SNI 是任意 `{instance}-{port}.base_domain`，必须提供**通配证书 `*.base_domain`**（示例生成脚本 `scripts/gen-test-certs.sh`）。
+- forward HTTPS 站点证书按**精确域名**匹配；openstack `addressing: subdomain` 站点的 SNI 是任意 `{instance}-{port}.base_domain`，必须提供**通配证书 `*.base_domain`**；openstack `addressing: path` 站点只使用**精确 `base_domain` 证书**（无需泛解析/通配证书），详见 [`path-addressing-deploy.md`](path-addressing-deploy.md)。
 - SNI 无任何站点证书 → 中断握手（TLS 层无 HTTP 状态码）；TLS 建立后 Host 命中 `https: false` 站点，或命中站点与 SNI 选中的证书不属于同一站点 → HTTP **421**。明文（80）Host 命中 `http: false` 站点 → HTTP **404**（拒绝明文降级；两个监听器对称：421 对应 443 侧，404 对应 80 侧）。
 
 ## 5. 配置变更 / 防火墙
@@ -101,11 +101,27 @@ TLS 证书在进程内维护（`SniCertSource` 读共享快照），**执行 `ir
 - 防火墙：openstack 站点的 `firewall_dir` **必填**；未配置或目录不存在 → 加载/reload 校验失败（保持旧配置）。在该目录下放 `INSTANCE.role`（`allowed_ports`/`whitelist`/`blacklist`，CIDR 或纯 IP），reload 即生效；单文件解析失败整份拒绝并保持旧规则。
 - 敏感项：凭据建议走 `${ENV}`（`${OS_PASSWORD}` 等），`Environment=` 注入；`Debug`/日志/`/version` 永不落 secret。
 
+### 5.1 OpenStack 子目录寻址（`addressing: path`）
+
+当 DNS 服务商不支持 `*.base_domain` 泛解析时，站点可改用：
+
+```text
+http(s)://{base_domain}/{instance|uuid}_{port}/...
+```
+
+- DNS 只需精确 `base_domain`；TLS 只需覆盖该域名的普通证书。
+- Iris 剥离 `/{instance}_{port}` 前缀后转发，查询串保留；`/INS001_8080` 与 `/INS001_8080/` 都转发到上游 `/`。
+- 通配 Host（`INS001-8080.base_domain`）在 path 站点上返回 404；非法前缀返回 404；防火墙仍返回 403。
+- 同一 `base_domain` 不能同时配置 subdomain 与 path；迁移时修改 `addressing` 后 reload，旧通配 URL 立即失效。
+- 完整部署步骤、迁移/回滚与验证命令见 [`path-addressing-deploy.md`](path-addressing-deploy.md)。
+
 ## 6. 排障
 
 | 症状 | 处置 |
 |---|---|
 | reload 后进程被 SIGHUP 杀掉 | 该二进制未注册 SIGHUP 重载任务；确认运行的是构建于快照热重载之后的 `target/release/iris` |
+| path 站点全部 404 | Host 是否精确等于 `base_domain`、站点是否为 `addressing: path`、首段是否为合法的 `{instance}_{port}` |
+| path 上游仍收到前缀 | 确认已升级到 P19+ 且 reload 成功；检查前置代理是否保留原始路径 |
 | 443 握手失败、无 HTTP 状态 | SNI 无证书匹配（通配证书未配/未重载）；`openssl s_client -servername <域名>` 看是否出证书 |
 | openstack 站点 502 | 解析器错误（认证失败/发现不可用/无地址）；上游 floating 故障已自动回退 fixed 仍失败 |
 | openstack 站点 403 | 防火墙 default-deny：未开放端口 / 未命中白名单 / 黑名单 / 无 role 文件 |

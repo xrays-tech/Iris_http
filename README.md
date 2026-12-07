@@ -163,6 +163,7 @@ iris reload --pidfile /run/iris/iris.pid   # 发 SIGHUP；校验失败保持旧�
 | `dev-docs/firewall.md` | 防火墙判定顺序与白/黑名单语义 |
 | `dev-docs/reload.md` | 热重载机制、信号、优雅关闭/升级 |
 | `dev-docs/ops-deploy.md` | **部署与运维**：systemd unit、证书零停机轮换、排障 |
+| `dev-docs/path-addressing-deploy.md` | **OpenStack 子目录寻址部署**：DNS、证书、配置、防火墙、迁移/回滚、排障 |
 
 开发计划与门禁见 `dev-docs/plan/`（P0–P8 分步、跨阶段接口契约、验收门禁）。
 

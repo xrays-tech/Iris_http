@@ -1,6 +1,6 @@
 # Iris HTTP — 技术设计文档（含实现与验证记录）
 
-Rust + Pingora 的 HTTP/HTTPS 反向代理。需求来源：`propose.md`。实现已按 TDD 分阶段完成（P0–P8），并经受一次全量 code-review（发现并修复 8 项缺陷：原子快照、共享健康注册表、证书热重载、并发合并取消防护、认证超时等）；后续 P14 增加**独立 OpenStack 环境文件 + forward 后端按实例名/UUID**（见 `plan/14-forward-instance-backends.md`）。下述验证证据均为本仓库当前 HEAD（`60ca157`）实测输出。
+Rust + Pingora 的 HTTP/HTTPS 反向代理。需求来源：`propose.md`。实现已按 TDD 分阶段完成（P0–P8），并经受一次全量 code-review（发现并修复 8 项缺陷：原子快照、共享健康注册表、证书热重载、并发合并取消防护、认证超时等）；后续 P14 增加**独立 OpenStack 环境文件 + forward 后端按实例名/UUID**（见 `plan/14-forward-instance-backends.md`），P19 增加 **OpenStack 子目录寻址**（见 `path-addressing-deploy.md`）。下述验证证据为 P19 工作树实测输出。
 
 ## 设计文档
 
@@ -12,9 +12,10 @@ Rust + Pingora 的 HTTP/HTTPS 反向代理。需求来源：`propose.md`。实�
 | `firewall.md` | 防火墙规则：`INSTANCE.role` 格式、default-deny 判定顺序、白/黑名单语义 |
 | `reload.md` | `reload` 命令热重载、生效机制、信号与优雅关闭/升级、运维联动 |
 | `ops-deploy.md` | 部署与运维：systemd unit、证书零停机轮换、配置/防火墙变更、排障 |
+| `path-addressing-deploy.md` | OpenStack 子目录寻址部署：DNS、证书、站点配置、防火墙、迁移/回滚、排障 |
 | `plan/01-overview.md` | 开发计划入口（分步文件 `plan/03…13`、门禁 `plan/13-gates-risks.md`） |
 
-阅读顺序：`design.md` → `config.md` → `discovery.md` → `firewall.md` → `reload.md`。
+阅读顺序：`design.md` → `config.md` → `discovery.md` → `firewall.md` → `reload.md`；部署 path 模式时先读 `path-addressing-deploy.md`。
 
 版本基线：Pingora 0.9.x（API 以 `cloudflare/pingora` main 2026-10 核对）；OpenStack 发现行为对齐 `xrays-tech/Iris_ssh`。
 
