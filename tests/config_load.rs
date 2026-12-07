@@ -11,8 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use iris_http::config::{
-    load_config, load_openstack_envs, AuthCredentials, BackendTarget, Config, ConfigError,
-    HealthKind, LbMode, OpenStackSite,
+    load_config, load_openstack_envs, Addressing, AuthCredentials, BackendTarget, Config,
+    ConfigError, HealthKind, LbMode, OpenStackSite,
 };
 
 /// A minimal, otherwise-valid `application_credential` environment.
@@ -178,7 +178,10 @@ fn non_yaml_files_are_ignored() {
     let cfg = load_ok(
         &[
             ("README.md", "# not a site\n"),
-            ("001.yaml", &forward_yaml("backends:\n  - addr: 127.0.0.1:80\n")),
+            (
+                "001.yaml",
+                &forward_yaml("backends:\n  - addr: 127.0.0.1:80\n"),
+            ),
         ],
         &HashMap::new(),
     );
@@ -245,7 +248,8 @@ fn load_envs_missing_credentials_is_validate() {
                \x20 password: p\n  project_name: pr\n  project_domain_name: Default\n\
                nova: {}\n";
     let (_guard, envs) = envs_dir(&[("prod.yaml", bad)]);
-    let err = load_openstack_envs(&envs, &HashMap::new()).expect_err("missing user_domain rejected");
+    let err =
+        load_openstack_envs(&envs, &HashMap::new()).expect_err("missing user_domain rejected");
     assert!(matches!(err, ConfigError::Validate(_)), "got {err:?}");
 }
 
@@ -263,9 +267,14 @@ fn load_envs_expands_env_and_reports_missing() {
                       \x20 application_credential_id: a\n  application_credential_secret: ${OS_SECRET}\n\
                       nova: {}\n";
     let (_guard, envs) = envs_dir(&[("prod.yaml", with_token)]);
-    let loaded =
-        load_openstack_envs(&envs, &env(&[("OS_SECRET", "topsecret")])).expect("expands");
-    match &loaded.get("prod").expect("prod env").config().auth.credentials {
+    let loaded = load_openstack_envs(&envs, &env(&[("OS_SECRET", "topsecret")])).expect("expands");
+    match &loaded
+        .get("prod")
+        .expect("prod env")
+        .config()
+        .auth
+        .credentials
+    {
         AuthCredentials::ApplicationCredential { secret, .. } => assert_eq!(secret, "topsecret"),
         other => panic!("expected ApplicationCredential, got {other:?}"),
     }
@@ -443,7 +452,8 @@ fn forward_openstack_env_without_instance_backend_is_allowed() {
 
 #[test]
 fn forward_instance_backend_unknown_env_rejected() {
-    let yaml = forward_yaml("openstack_env: ghost\nbackends:\n  - instance: INS001\n    port: 80\n");
+    let yaml =
+        forward_yaml("openstack_env: ghost\nbackends:\n  - instance: INS001\n    port: 80\n");
     let err = load_err(&[("a.yaml", &yaml)], &HashMap::new());
     assert!(matches!(err, ConfigError::Validate(_)), "got {err:?}");
 }
@@ -618,9 +628,37 @@ fn openstack_cache_ttl_defaults_to_one_day() {
         &HashMap::new(),
     );
     assert_eq!(
-        cfg.openstack_envs.get("prod").expect("prod env").config.cache_ttl_secs,
+        cfg.openstack_envs
+            .get("prod")
+            .expect("prod env")
+            .config
+            .cache_ttl_secs,
         86_400
     );
+}
+
+#[test]
+fn openstack_addressing_defaults_to_subdomain() {
+    let cfg = load_ok(&[("o.yaml", &openstack_yaml(""))], &HashMap::new());
+    assert_eq!(cfg.openstack[0].addressing, Addressing::Subdomain);
+}
+
+#[test]
+fn openstack_path_addressing_parses() {
+    let cfg = load_ok(
+        &[("o.yaml", &openstack_yaml("addressing: path\n"))],
+        &HashMap::new(),
+    );
+    assert_eq!(cfg.openstack[0].addressing, Addressing::Path);
+}
+
+#[test]
+fn openstack_invalid_addressing_rejected() {
+    let err = load_err(
+        &[("o.yaml", &openstack_yaml("addressing: directory\n"))],
+        &HashMap::new(),
+    );
+    assert!(matches!(err, ConfigError::Parse { .. }), "got {err:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -686,7 +724,11 @@ fn openstack_cache_ttl_bounds_inclusive() {
             &HashMap::new(),
         );
         assert_eq!(
-            cfg.openstack_envs.get("prod").expect("prod env").config.cache_ttl_secs,
+            cfg.openstack_envs
+                .get("prod")
+                .expect("prod env")
+                .config
+                .cache_ttl_secs,
             ttl
         );
     }
@@ -922,7 +964,8 @@ fn unknown_field_is_parse_with_file_path() {
 
 #[test]
 fn wrong_field_type_is_parse() {
-    let yaml = "name: s\nmode: forward\ndomain: a.example.com\nhttps: \"yes please\"\nbackends: []\n";
+    let yaml =
+        "name: s\nmode: forward\ndomain: a.example.com\nhttps: \"yes please\"\nbackends: []\n";
     let err = load_err(&[("a.yaml", yaml)], &HashMap::new());
     assert!(matches!(err, ConfigError::Parse { .. }), "got {err:?}");
 }
@@ -986,7 +1029,10 @@ fn debug_redacts_application_credential_secret() {
         &HashMap::new(),
     );
     let rendered = format!("{cfg:?}");
-    assert!(!rendered.contains("supersecret"), "secret leaked: {rendered}");
+    assert!(
+        !rendered.contains("supersecret"),
+        "secret leaked: {rendered}"
+    );
 
     // Debugging the openstack site, the environment, or its auth directly must
     // not leak either.

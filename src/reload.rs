@@ -480,8 +480,8 @@ mod tests {
     use url::Url;
 
     use crate::config::{
-        AuthConfig, AuthCredentials, Backend, BackendTarget, ForwardSite, HealthCheck, HealthKind,
-        LbMode, NovaConfig, OpenStackConfig, OpenStackEnv, OpenStackSite,
+        Addressing, AuthConfig, AuthCredentials, Backend, BackendTarget, ForwardSite, HealthCheck,
+        HealthKind, LbMode, NovaConfig, OpenStackConfig, OpenStackEnv, OpenStackSite,
     };
 
     fn env_config(cache_ttl_secs: u64) -> OpenStackConfig {
@@ -537,6 +537,7 @@ mod tests {
         OpenStackSite {
             name: name.to_owned(),
             base_domain: base_domain.to_owned(),
+            addressing: Addressing::Subdomain,
             http: true,
             https: false,
             cert_file: None,
@@ -585,6 +586,18 @@ mod tests {
         tweaked.forward[0].backends[0].target =
             BackendTarget::Addr(SocketAddr::from(([127, 0, 0, 1], 19999)));
         assert_ne!(one, config_fingerprint(&tweaked));
+    }
+
+    #[test]
+    fn addressing_change_changes_the_fingerprint() {
+        let subdomain = config_a();
+        let mut path = config_a();
+        path.openstack[0].addressing = Addressing::Path;
+        assert_ne!(
+            config_fingerprint(&subdomain),
+            config_fingerprint(&path),
+            "changing addressing must trigger a reload"
+        );
     }
 
     #[test]
@@ -784,7 +797,9 @@ mod tests {
 
         // Same openstack config, different forward lane.
         let mut same_openstack = config_a();
-        same_openstack.forward.push(forward_site("api", "api.example.com", 18083));
+        same_openstack
+            .forward
+            .push(forward_site("api", "api.example.com", 18083));
         apply_new_config(&state, same_openstack).expect("apply");
 
         let after = state.resolver_for("prod").expect("resolver present");
@@ -997,7 +1012,11 @@ mod tests {
     #[test]
     fn reload_adds_a_health_checked_site_to_the_shared_registry() {
         let state = own_state(config_a());
-        assert_eq!(state.probes().slot_count(), 0, "no health checks configured yet");
+        assert_eq!(
+            state.probes().slot_count(),
+            0,
+            "no health checks configured yet"
+        );
 
         let mut next = config_a();
         next.forward.push(health_checked_site("api", 18083));
@@ -1016,7 +1035,11 @@ mod tests {
 
         // Removing the site stops probing it (FIX #8).
         apply_new_config(&state, config_a()).expect("apply");
-        assert_eq!(state.probes().slot_count(), 0, "a removed site stops being probed");
+        assert_eq!(
+            state.probes().slot_count(),
+            0,
+            "a removed site stops being probed"
+        );
         assert!(state.lb("api").is_none());
     }
 
@@ -1098,7 +1121,10 @@ mod tests {
         let before = service.state.fingerprint();
 
         std::fs::write(sites.join("002-bad.yaml"), ": : not yaml\n").expect("write bad");
-        assert!(!service.reload_once(true), "an invalid config must not reload");
+        assert!(
+            !service.reload_once(true),
+            "an invalid config must not reload"
+        );
         assert_eq!(
             service.state.fingerprint().as_str(),
             before.as_str(),

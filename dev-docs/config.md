@@ -104,7 +104,8 @@ health_check:
 ```yaml
 name: rent
 mode: openstack
-base_domain: rent.do.top         # 访问形态：{instance_name}-{port}.rent.do.top
+base_domain: rent.do.top         # 默认访问形态：{instance_name}-{port}.rent.do.top
+addressing: subdomain            # 可选：subdomain（默认）| path
 https: true
 cert_file: /etc/iris/certs/rent.do.top.crt
 key_file:  /etc/iris/certs/rent.do.top.key
@@ -114,9 +115,24 @@ firewall_dir: /etc/iris/firewall # 必填；按 firewall.md 强制执行 ACL（d
 openstack_env: prod              # 必填；引用 <config-dir>/openstack/prod.yaml（§4.1）
 ```
 
-- `base_domain`：openstack 站点的根域；形如 `{instance}-{port}.{base_domain}` 的 Host 命中（§8 解析规则）。
+- `base_domain`：openstack 站点的根域。`addressing: subdomain`（默认）时形如 `{instance}-{port}.{base_domain}` 的 Host 命中；`addressing: path` 时仅裸 `base_domain` 命中，并从 URL 第一段解析 `{instance|uuid}_{port}`（§8 解析规则）。
+- `addressing`：**可选**，`subdomain`（默认）或 `path`，每个站点只能选一种。`path` 模式适用于域名服务商不支持二级域名泛解析的场景；HTTPS 只需精确覆盖 `base_domain` 的证书，无需 `*.base_domain` 通配证书。
 - `firewall_dir`：**必填**。目录必须存在，缺失或不存在 → 加载校验失败（`ConfigError::Validate`，reload 时保持旧配置）。ACL 恒定强制执行（无 role 或端口未开放 → 403 拒绝）；不再存在"未配置防火墙"的跳过路径（见 `firewall.md` §4）。
 - `openstack_env`：**必填**。站点文件**不再接受内嵌 `openstack:` 块**（旧格式 → Parse 错误）；必须引用一个已加载的环境，否则整份配置校验失败（§6）。引用方式也适用于 forward 站点的 instance 后端（§3）。
+
+`addressing: path` 示例：
+
+```yaml
+name: rent-path
+mode: openstack
+base_domain: rent.do.top
+addressing: path
+https: false
+firewall_dir: /etc/iris/firewall
+openstack_env: prod
+```
+
+访问 `http://rent.do.top/INS001_8080/api`：路由到实例 `INS001`、端口 `8080`，剥离前缀后上游路径为 `/api`；`/INS001_8080` 与 `/INS001_8080/` 均映射到上游 `/`。查询串保留，非法/缺失前缀返回 404。
 
 ### 4.1 独立环境文件（`<config-dir>/openstack/<env-name>.yaml`）
 
@@ -199,21 +215,26 @@ nova:
 
 输入：请求 `Host` 头或 TLS SNI（443）。归一化：**小写、去尾部点**；剥离**任意合法端口** `:<port>`（`1..=65535`，含缺省 `:80`/`:443` 与非缺省端口；非数字、`0`、溢出等非法后缀保留）——浏览器可从任意端口访问代理（如 `http://…:8080`、`https://…:40443`），仍以裸域名命中站点；openstack 真实上游端口来自 §8 命中的 `{instance}-{port}` 前缀，与浏览器访问所用端口无关。
 
-**匹配顺序（先精确、后通配）**：
+**匹配顺序（先精确、后通配、再子目录）**：
 
 1. `RoutingTable.exact`：`HashMap<Domain, SiteEntry>` 精确命中（forward 或 openstack 站点的 `base_domain` 本身不参与精确表）。
-2. openstack 通配：对每个 `base_domain`，用正则
+2. openstack 通配：对每个 `addressing: subdomain` 的 `base_domain`，用正则
    `^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)-([0-9]{1,5})\.` + `escape_regex(base_domain) + $`
    提取 `instance_name` 与 `port`：
    - 以 **最后一个 `-`** 分割前缀（容器名/instance 名允许含 `-`，如 `my-app1-80` → `instance=my-app1`, `port=80`）。
    - 端口不在 `1..=65535` → 视为格式非法。
    - 合法 → 站点引用 + `InstanceTarget { instance_name, port }`。
-3. 均未命中 → `request_filter` 返回 404。
+3. openstack 子目录：对每个 `addressing: path` 的 `base_domain`，仅当 Host 精确等于 `base_domain` 时，解析路径第一段 `{instance}_{port}`（以 **最后一个 `_`** 分割；实例名/UUID 可含 `-`）：
+   - `/{instance}_{port}` → 上游 `/`
+   - `/{instance}_{port}/` → 上游 `/`
+   - `/{instance}_{port}/rest...` → 上游 `/rest...`（保留查询串）
+   - 前缀缺失、首段为空、实例标签非法或端口不在 `1..=65535` → 按未命中处理。
+4. 均未命中 → `request_filter` 返回 404。
 
 **歧义策略**：
 
-- 精确匹配始终优先于任何通配（如 `www.rent.do.top` 被 forward 站点精确占用时，非 `{instance}-{port}` 形态归精确站点；`{instance}-{port}` 形态仍可能命中通配——启动校验要求 `domain` 不与 `base_domain` 重叠来消除此类冲突）。
-- 若多个 openstack 站点的正则同时命中（由 §6 的 base_domain 互不重叠校验排除），不可能发生。
+- 精确匹配始终优先于任何通配/子目录（如 `www.rent.do.top` 被 forward 站点精确占用时，非 `{instance}-{port}` 形态归精确站点；`{instance}-{port}` 形态仍可能命中通配——启动校验要求 `domain` 不与 `base_domain` 重叠来消除此类冲突）。
+- 若多个 openstack 站点的匹配器同时命中（由 §6 的 base_domain 互不重叠校验排除），不可能发生。
 
 ## 9. reload 语义（配置视角）
 

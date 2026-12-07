@@ -290,8 +290,8 @@ mod tests {
     use url::Url;
 
     use crate::config::{
-        AuthConfig, AuthCredentials, Backend, BackendTarget, Config, ForwardSite, LbMode,
-        NovaConfig, OpenStackConfig, OpenStackEnv, OpenStackSite,
+        Addressing, AuthConfig, AuthCredentials, Backend, BackendTarget, Config, ForwardSite,
+        LbMode, NovaConfig, OpenStackConfig, OpenStackEnv, OpenStackSite,
     };
 
     fn envs() -> HashMap<String, Arc<OpenStackEnv>> {
@@ -341,6 +341,7 @@ mod tests {
         OpenStackSite {
             name: name.to_owned(),
             base_domain: base_domain.to_owned(),
+            addressing: Addressing::Subdomain,
             http: true,
             https: false,
             cert_file: None,
@@ -397,7 +398,11 @@ mod tests {
 
     #[test]
     fn http_only_sites_yield_empty_cert_map() {
-        let state = state_with(vec![forward_site("www", "www.example.com", LbMode::RoundRobin)]);
+        let state = state_with(vec![forward_site(
+            "www",
+            "www.example.com",
+            LbMode::RoundRobin,
+        )]);
         assert!(state.snapshot().certs.lookup("www.example.com").is_none());
     }
 
@@ -472,12 +477,19 @@ mod tests {
         );
         let a = state.resolver_for("prod").expect("prod resolver");
         let b = state.resolver_for("prod").expect("prod resolver");
-        assert!(Arc::ptr_eq(&a, &b), "both sites must share the env resolver");
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "both sites must share the env resolver"
+        );
     }
 
     #[test]
     fn addr_only_forward_site_builds_a_static_pool() {
-        let state = state_with(vec![forward_site("www", "www.example.com", LbMode::RoundRobin)]);
+        let state = state_with(vec![forward_site(
+            "www",
+            "www.example.com",
+            LbMode::RoundRobin,
+        )]);
         assert!(matches!(
             state.lb("www").expect("pool").as_ref(),
             crate::lb::ForwardBackends::Static(_)

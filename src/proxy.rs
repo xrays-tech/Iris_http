@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pingora::http::ResponseHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
@@ -81,6 +81,12 @@ pub struct Ctx {
     /// rather than re-selecting a different one. `Ctx` is per-request, so this
     /// never bleeds across requests.
     pub pool_pick: Option<PoolPick>,
+    /// Upstream path rewrite for path-addressed OpenStack sites.
+    ///
+    /// `None` leaves the request path unchanged; `Some` replaces it (the
+    /// `/{instance}_{port}` prefix has been stripped) in
+    /// `upstream_request_filter`.
+    pub upstream_path: Option<String>,
 }
 
 /// The forward-lane proxy application.
@@ -107,18 +113,26 @@ pub struct SiteFacts<'a> {
 pub fn site_facts<'a>(snapshot: &'a Snapshot, decision: &RouteDecision) -> Option<SiteFacts<'a>> {
     match decision {
         RouteDecision::Forward { site_idx, .. } => {
-            snapshot.config.forward.get(*site_idx).map(|site| SiteFacts {
-                http: site.http,
-                https: site.https,
-                name: site.name.as_str(),
-            })
+            snapshot
+                .config
+                .forward
+                .get(*site_idx)
+                .map(|site| SiteFacts {
+                    http: site.http,
+                    https: site.https,
+                    name: site.name.as_str(),
+                })
         }
         RouteDecision::OpenStack { site_idx, .. } => {
-            snapshot.config.openstack.get(*site_idx).map(|site| SiteFacts {
-                http: site.http,
-                https: site.https,
-                name: site.name.as_str(),
-            })
+            snapshot
+                .config
+                .openstack
+                .get(*site_idx)
+                .map(|site| SiteFacts {
+                    http: site.http,
+                    https: site.https,
+                    name: site.name.as_str(),
+                })
         }
         RouteDecision::NotFound => None,
     }
@@ -149,33 +163,71 @@ pub enum RouteDecision {
 
 /// Resolve a raw request host to a [`RouteDecision`] against `snapshot`.
 ///
-/// Host normalisation follows `config.md` §8; matching order (exact then
-/// wildcard) is owned by [`crate::routing::RoutingTable::lookup`].
+/// Host normalisation follows `config.md` §8; matching order (exact,
+/// subdomain wildcard, then path-addressed base) is owned by
+/// [`crate::routing::RoutingTable::lookup_request`]. This host-only helper is
+/// kept for callers/tests without a path; request handling uses
+/// [`decide_request`] so path-addressed sites can route and rewrite.
 pub fn decide_route(snapshot: &Snapshot, raw_host: &str) -> RouteDecision {
+    decide_request(snapshot, raw_host, "").0
+}
+
+/// Resolve a full request to a [`RouteDecision`] plus an optional upstream path
+/// rewrite.
+///
+/// `raw_path` is the request-target path (never includes the query string).
+/// The rewrite is `Some` only for path-addressed OpenStack sites.
+pub fn decide_request(
+    snapshot: &Snapshot,
+    raw_host: &str,
+    raw_path: &str,
+) -> (RouteDecision, Option<String>) {
     let host = normalize_host(raw_host);
-    let target = snapshot.routing.lookup(&host);
-    match target {
-        None => RouteDecision::NotFound,
-        Some(RouteTarget::Forward(idx)) => {
-            let site = snapshot
-                .config
-                .forward
-                .get(idx)
-                .map(|site| site.name.clone());
-            match site {
-                Some(site) => RouteDecision::Forward { site, site_idx: idx },
-                None => RouteDecision::NotFound,
+    match snapshot.routing.lookup_request(&host, raw_path) {
+        None => (RouteDecision::NotFound, None),
+        Some(matched) => match matched.target {
+            RouteTarget::Forward(idx) => {
+                let site = snapshot
+                    .config
+                    .forward
+                    .get(idx)
+                    .map(|site| site.name.clone());
+                match site {
+                    Some(site) => (
+                        RouteDecision::Forward {
+                            site,
+                            site_idx: idx,
+                        },
+                        matched.upstream_path,
+                    ),
+                    None => (RouteDecision::NotFound, None),
+                }
             }
-        }
-        Some(RouteTarget::OpenStack {
-            site_idx,
-            instance,
-            port,
-        }) => RouteDecision::OpenStack {
-            site_idx,
-            instance,
-            port,
+            RouteTarget::OpenStack {
+                site_idx,
+                instance,
+                port,
+            } => (
+                RouteDecision::OpenStack {
+                    site_idx,
+                    instance,
+                    port,
+                },
+                matched.upstream_path,
+            ),
         },
+    }
+}
+
+/// Build the upstream request target from a path-addressed route.
+///
+/// `upstream_path` has already been validated as an origin-form path by
+/// [`crate::routing::parse_instance_path`]; the downstream query string is
+/// preserved verbatim.
+fn rewrite_upstream_target(upstream_request: &RequestHeader, upstream_path: &str) -> String {
+    match upstream_request.uri.query() {
+        Some(query) => format!("{upstream_path}?{query}"),
+        None => upstream_path.to_owned(),
     }
 }
 
@@ -185,11 +237,7 @@ pub fn decide_route(snapshot: &Snapshot, raw_host: &str) -> RouteDecision {
 /// A [`ForwardBackends::Static`] site selects a dial-ready address
 /// ([`PoolPick::Static`]); a [`ForwardBackends::Instance`] site selects an
 /// instance (or a literal address in a mixed pool) to resolve at request time.
-pub fn select_backend(
-    snapshot: &Snapshot,
-    site: &str,
-    client: Option<IpAddr>,
-) -> Option<PoolPick> {
+pub fn select_backend(snapshot: &Snapshot, site: &str, client: Option<IpAddr>) -> Option<PoolPick> {
     match snapshot.lbs.get(site)?.as_ref() {
         ForwardBackends::Static(lb) => lb.select(client).map(PoolPick::Static),
         ForwardBackends::Instance(pool) => pool.select(client),
@@ -251,7 +299,9 @@ async fn resolve_forward_instance(
         .iter()
         .find(|candidate| candidate.name == site)
         .and_then(|candidate| candidate.openstack_env.as_deref());
-    let resolver = env_name.and_then(|env| snapshot.resolvers.get(env)).cloned()?;
+    let resolver = env_name
+        .and_then(|env| snapshot.resolvers.get(env))
+        .cloned()?;
     match resolver.resolve(instance).await {
         Ok(resolved) => Some(resolved),
         Err(err) => {
@@ -516,7 +566,10 @@ pub async fn openstack_gate(
     let has_firewall = true;
 
     // Firewall ACL first: a denial must not reach discovery (`firewall.md` §1).
-    let table = snapshot.firewall.get(&site_name).map(|table| table.as_ref());
+    let table = snapshot
+        .firewall
+        .get(&site_name)
+        .map(|table| table.as_ref());
     let status = match client {
         Some(ip) => {
             let verdict = firewall_verdict_to_http(table, instance, port, ip, has_firewall);
@@ -586,7 +639,9 @@ pub async fn openstack_gate(
 fn tls_sni(session: &Session) -> Option<String> {
     let digest = session.as_downstream().digest()?;
     let ssl = digest.ssl_digest.as_ref()?;
-    ssl.extension.get::<TlsSni>().map(|sni| sni.as_str().to_owned())
+    ssl.extension
+        .get::<TlsSni>()
+        .map(|sni| sni.as_str().to_owned())
 }
 
 /// The downstream client IP, if the session exposes one.
@@ -604,13 +659,22 @@ fn client_ip(session: &Session) -> Option<IpAddr> {
 /// URI (`:authority`) with no `Host` header, so that is the fallback.
 fn request_host(session: &Session) -> String {
     let req = session.as_downstream().req_header();
-    if let Some(host) = req.headers.get("host").and_then(|value| value.to_str().ok()) {
+    if let Some(host) = req
+        .headers
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+    {
         return host.to_owned();
     }
     req.uri
         .authority()
         .map(|authority| authority.as_str().to_owned())
         .unwrap_or_default()
+}
+
+/// The request-target path (never the query string).
+fn request_path(session: &Session) -> String {
+    session.as_downstream().req_header().uri.path().to_owned()
 }
 
 /// Insert a response header, logging (never panicking) on failure.
@@ -634,7 +698,8 @@ impl ProxyHttp for IrisProxy {
         // read this same value, so a reload can never be observed half-applied.
         let snapshot = self.shared.snapshot();
         let host = request_host(session);
-        let decision = decide_route(&snapshot, &host);
+        let path = request_path(session);
+        let (decision, upstream_path) = decide_request(&snapshot, &host, &path);
         let sni = tls_sni(session);
         let facts = site_facts(&snapshot, &decision);
 
@@ -681,8 +746,7 @@ impl ProxyHttp for IrisProxy {
                 instance,
                 port,
             } => {
-                match openstack_gate(&snapshot, site_idx, &instance, port, client_ip(session))
-                    .await
+                match openstack_gate(&snapshot, site_idx, &instance, port, client_ip(session)).await
                 {
                     OpenStackOutcome::Deny(code) => {
                         session.respond_error(code).await?;
@@ -702,6 +766,7 @@ impl ProxyHttp for IrisProxy {
                         ctx.instance = Some(instance);
                         ctx.openstack_port = Some(port);
                         ctx.resolved = Some(resolved);
+                        ctx.upstream_path = upstream_path;
                         ctx.snapshot = Some(snapshot);
                         Ok(false)
                     }
@@ -762,14 +827,13 @@ impl ProxyHttp for IrisProxy {
                         cached: None,
                     },
                     None => {
-                        let selected = select_pick(snapshot, site, client_ip(session)).ok_or_else(
-                            || {
+                        let selected =
+                            select_pick(snapshot, site, client_ip(session)).ok_or_else(|| {
                                 Error::explain(
                                     ErrorType::HTTPStatus(502),
                                     format!("no healthy upstream for forward site '{site}'"),
                                 )
-                            },
-                        )?;
+                            })?;
                         ctx.pool_pick = Some(selected.pick.clone());
                         selected
                     }
@@ -819,6 +883,28 @@ impl ProxyHttp for IrisProxy {
         Ok(Box::new(peer))
     }
 
+    async fn upstream_request_filter(
+        &self,
+        _session: &mut Session,
+        upstream_request: &mut RequestHeader,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        // Path-addressed OpenStack sites strip the `/{instance}_{port}` prefix;
+        // every other route keeps the downstream request path unchanged.
+        if let Some(path) = ctx.upstream_path.as_deref() {
+            let target = rewrite_upstream_target(upstream_request, path);
+            upstream_request
+                .set_raw_path(target.as_bytes())
+                .map_err(|_| {
+                    Error::explain(
+                        ErrorType::InternalError,
+                        "path-addressed route produced an invalid upstream target",
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
     fn fail_to_connect(
         &self,
         _session: &mut Session,
@@ -846,11 +932,8 @@ impl ProxyHttp for IrisProxy {
                 // address (never re-select a different instance); if it has no
                 // distinct fixed address, fail the request rather than retry.
                 Some(PoolPick::Instance { .. }) => {
-                    if instance_fallback(
-                        ctx.pool_pick.as_ref(),
-                        ctx.resolved.as_ref(),
-                        ctx.retries,
-                    ) {
+                    if instance_fallback(ctx.pool_pick.as_ref(), ctx.resolved.as_ref(), ctx.retries)
+                    {
                         ctx.use_fixed = true;
                         true
                     } else {
@@ -886,7 +969,9 @@ impl ProxyHttp for IrisProxy {
 mod tests {
     use super::*;
 
-    use crate::config::{Backend, BackendTarget, Config, ForwardSite, LbMode, OpenStackSite};
+    use crate::config::{
+        Addressing, Backend, BackendTarget, Config, ForwardSite, LbMode, OpenStackSite,
+    };
 
     fn forward_site(name: &str, domain: &str, ports: &[(u16, u32)]) -> ForwardSite {
         ForwardSite {
@@ -917,6 +1002,7 @@ mod tests {
         OpenStackSite {
             name: name.to_owned(),
             base_domain: base_domain.to_owned(),
+            addressing: Addressing::Subdomain,
             http: true,
             https: false,
             cert_file: None,
@@ -935,11 +1021,20 @@ mod tests {
         SharedState::try_new(config).expect("shared state builds")
     }
 
+    fn path_openstack_site(name: &str, base_domain: &str) -> OpenStackSite {
+        let mut site = openstack_site(name, base_domain);
+        site.addressing = Addressing::Path;
+        site
+    }
+
     // ----- decide_route (host normalisation -> route / 404) -----
 
     #[test]
     fn decide_route_matches_forward_site_case_insensitively() {
-        let state = state(vec![forward_site("www", "www.example.com", &[(18081, 1)])], vec![]);
+        let state = state(
+            vec![forward_site("www", "www.example.com", &[(18081, 1)])],
+            vec![],
+        );
         assert_eq!(
             decide_route(&state.snapshot(), "WWW.Example.COM:80"),
             RouteDecision::Forward {
@@ -951,8 +1046,14 @@ mod tests {
 
     #[test]
     fn decide_route_returns_not_found_for_unknown_host() {
-        let state = state(vec![forward_site("www", "www.example.com", &[(18081, 1)])], vec![]);
-        assert_eq!(decide_route(&state.snapshot(), "unknown.test"), RouteDecision::NotFound);
+        let state = state(
+            vec![forward_site("www", "www.example.com", &[(18081, 1)])],
+            vec![],
+        );
+        assert_eq!(
+            decide_route(&state.snapshot(), "unknown.test"),
+            RouteDecision::NotFound
+        );
         assert_eq!(decide_route(&state.snapshot(), ""), RouteDecision::NotFound);
     }
 
@@ -968,7 +1069,66 @@ mod tests {
             }
         );
         // Bare base domain is not routable.
-        assert_eq!(decide_route(&state.snapshot(), "rent.do.top"), RouteDecision::NotFound);
+        assert_eq!(
+            decide_route(&state.snapshot(), "rent.do.top"),
+            RouteDecision::NotFound
+        );
+    }
+
+    #[test]
+    fn decide_request_routes_path_addressed_site_and_strips_prefix() {
+        let state = state(vec![], vec![path_openstack_site("rent", "rent.do.top")]);
+        let (decision, upstream_path) =
+            decide_request(&state.snapshot(), "RENT.DO.TOP:80", "/my-app_8080/api/v1");
+        assert_eq!(
+            decision,
+            RouteDecision::OpenStack {
+                site_idx: 0,
+                instance: "my-app".to_owned(),
+                port: 8080,
+            }
+        );
+        assert_eq!(upstream_path.as_deref(), Some("/api/v1"));
+    }
+
+    #[test]
+    fn decide_request_does_not_route_path_site_by_wildcard_host() {
+        let state = state(vec![], vec![path_openstack_site("rent", "rent.do.top")]);
+        assert_eq!(
+            decide_request(&state.snapshot(), "my-app-8080.rent.do.top", "/api/v1"),
+            (RouteDecision::NotFound, None)
+        );
+    }
+
+    #[test]
+    fn decide_request_keeps_original_path_for_forward_site() {
+        let state = state(
+            vec![forward_site("www", "www.example.com", &[(18081, 1)])],
+            vec![],
+        );
+        let (decision, upstream_path) =
+            decide_request(&state.snapshot(), "www.example.com", "/my-app_8080/api");
+        assert_eq!(
+            decision,
+            RouteDecision::Forward {
+                site: "www".to_owned(),
+                site_idx: 0,
+            }
+        );
+        assert_eq!(upstream_path, None);
+    }
+
+    #[test]
+    fn rewrite_upstream_target_preserves_query_string() {
+        let request = RequestHeader::build("GET", b"/my-app_8080/api?x=1&y=two", None)
+            .expect("request builds");
+        assert_eq!(rewrite_upstream_target(&request, "/api"), "/api?x=1&y=two");
+    }
+
+    #[test]
+    fn rewrite_upstream_target_drops_query_when_original_has_none() {
+        let request = RequestHeader::build("GET", b"/my-app_8080/", None).expect("request builds");
+        assert_eq!(rewrite_upstream_target(&request, "/"), "/");
     }
 
     // ----- select_backend -----
@@ -976,7 +1136,11 @@ mod tests {
     #[test]
     fn select_backend_returns_a_static_pool_pick() {
         let state = state(
-            vec![forward_site("www", "www.example.com", &[(18081, 1), (18082, 1)])],
+            vec![forward_site(
+                "www",
+                "www.example.com",
+                &[(18081, 1), (18082, 1)],
+            )],
             vec![],
         );
         let selected = select_backend(&state.snapshot(), "www", Some(IpAddr::from([10, 0, 0, 1])));
@@ -1009,7 +1173,10 @@ mod tests {
 
     #[test]
     fn select_backend_unknown_site_returns_none() {
-        let state = state(vec![forward_site("www", "www.example.com", &[(18081, 1)])], vec![]);
+        let state = state(
+            vec![forward_site("www", "www.example.com", &[(18081, 1)])],
+            vec![],
+        );
         assert_eq!(select_backend(&state.snapshot(), "missing", None), None);
     }
 
@@ -1052,9 +1219,18 @@ mod tests {
     fn should_serve_http_is_table_driven() {
         // http:false + cleartext -> deny; http:true + cleartext -> allow;
         // a TLS request is never gated here (the 421 guard owns 443).
-        assert!(!should_serve_http(false, false), "http:false cleartext denied");
-        assert!(should_serve_http(true, false), "http:true cleartext allowed");
-        assert!(should_serve_http(false, true), "TLS passes to the 421 guard");
+        assert!(
+            !should_serve_http(false, false),
+            "http:false cleartext denied"
+        );
+        assert!(
+            should_serve_http(true, false),
+            "http:true cleartext allowed"
+        );
+        assert!(
+            should_serve_http(false, true),
+            "TLS passes to the 421 guard"
+        );
         assert!(should_serve_http(true, true), "TLS passes to the 421 guard");
     }
 
@@ -1313,8 +1489,15 @@ mod tests {
             instance: "INS001".to_owned(),
             port: 8080,
         };
-        assert_eq!(reuse_pick(&Some(instance.clone()), 1), Some(instance.clone()));
-        assert_eq!(reuse_pick(&Some(instance), 0), None, "first attempt selects fresh");
+        assert_eq!(
+            reuse_pick(&Some(instance.clone()), 1),
+            Some(instance.clone())
+        );
+        assert_eq!(
+            reuse_pick(&Some(instance), 0),
+            None,
+            "first attempt selects fresh"
+        );
         let static_pick = PoolPick::Static(SocketAddr::from(([127, 0, 0, 1], 80)));
         assert_eq!(
             reuse_pick(&Some(static_pick), 1),
@@ -1492,7 +1675,11 @@ mod tests {
         site
     }
 
-    fn inject_resolver(shared: &SharedState, site: &str, resolver: Arc<dyn crate::openstack::Resolver>) {
+    fn inject_resolver(
+        shared: &SharedState,
+        site: &str,
+        resolver: Arc<dyn crate::openstack::Resolver>,
+    ) {
         let mut snapshot = shared.snapshot().shallow();
         let mut map = (*snapshot.resolvers).clone();
         map.insert(site.to_owned(), resolver);
@@ -1516,7 +1703,8 @@ mod tests {
         )));
         inject_resolver(&shared, "prod", fake.clone());
 
-        let outcome = openstack_gate(&shared.snapshot(), 0, "web", 80, Some(ip([127, 0, 0, 1]))).await;
+        let outcome =
+            openstack_gate(&shared.snapshot(), 0, "web", 80, Some(ip([127, 0, 0, 1]))).await;
         assert_eq!(
             outcome,
             OpenStackOutcome::Serve {
@@ -1534,13 +1722,18 @@ mod tests {
         std::fs::write(dir.path().join("web.role"), "allowed_ports: [80]\n").expect("write role");
         let shared = state(
             vec![],
-            vec![openstack_site_with_firewall("rent", "rent.do.top", dir.path())],
+            vec![openstack_site_with_firewall(
+                "rent",
+                "rent.do.top",
+                dir.path(),
+            )],
         );
         let fake = Arc::new(FakeResolver::ok(resolved(Some([203, 0, 113, 10]), None)));
         inject_resolver(&shared, "prod", fake.clone());
 
         // Port 8080 is not open for `web`.
-        let outcome = openstack_gate(&shared.snapshot(), 0, "web", 8080, Some(ip([127, 0, 0, 1]))).await;
+        let outcome =
+            openstack_gate(&shared.snapshot(), 0, "web", 8080, Some(ip([127, 0, 0, 1]))).await;
         assert_eq!(outcome, OpenStackOutcome::Deny(403));
         assert_eq!(fake.calls(), 0, "ACL denial must not reach discovery");
     }
@@ -1551,11 +1744,20 @@ mod tests {
         std::fs::write(dir.path().join("web.role"), "allowed_ports: [80]\n").expect("write role");
         let shared = state(
             vec![],
-            vec![openstack_site_with_firewall("rent", "rent.do.top", dir.path())],
+            vec![openstack_site_with_firewall(
+                "rent",
+                "rent.do.top",
+                dir.path(),
+            )],
         );
-        inject_resolver(&shared, "prod", Arc::new(FakeResolver::ok(resolved(Some([10, 0, 0, 1]), None))));
+        inject_resolver(
+            &shared,
+            "prod",
+            Arc::new(FakeResolver::ok(resolved(Some([10, 0, 0, 1]), None))),
+        );
 
-        let outcome = openstack_gate(&shared.snapshot(), 0, "ghost", 80, Some(ip([127, 0, 0, 1]))).await;
+        let outcome =
+            openstack_gate(&shared.snapshot(), 0, "ghost", 80, Some(ip([127, 0, 0, 1]))).await;
         assert_eq!(outcome, OpenStackOutcome::Deny(403));
     }
 
@@ -1569,11 +1771,20 @@ mod tests {
         .expect("write role");
         let shared = state(
             vec![],
-            vec![openstack_site_with_firewall("rent", "rent.do.top", dir.path())],
+            vec![openstack_site_with_firewall(
+                "rent",
+                "rent.do.top",
+                dir.path(),
+            )],
         );
-        inject_resolver(&shared, "prod", Arc::new(FakeResolver::ok(resolved(Some([10, 0, 0, 1]), None))));
+        inject_resolver(
+            &shared,
+            "prod",
+            Arc::new(FakeResolver::ok(resolved(Some([10, 0, 0, 1]), None))),
+        );
 
-        let outcome = openstack_gate(&shared.snapshot(), 0, "web", 80, Some(ip([127, 0, 0, 1]))).await;
+        let outcome =
+            openstack_gate(&shared.snapshot(), 0, "web", 80, Some(ip([127, 0, 0, 1]))).await;
         assert_eq!(outcome, OpenStackOutcome::Deny(403));
     }
 
@@ -1583,14 +1794,12 @@ mod tests {
         for (err, want) in [
             (ResolveError::NotFound, 404),
             (ResolveError::AuthFailed, 502),
-            (
-                ResolveError::DiscoveryUnavailable("down".to_owned()),
-                502,
-            ),
+            (ResolveError::DiscoveryUnavailable("down".to_owned()), 502),
             (ResolveError::NoAddress, 502),
         ] {
             inject_resolver(&shared, "prod", Arc::new(FakeResolver::err(err)));
-            let outcome = openstack_gate(&shared.snapshot(), 0, "web", 80, Some(ip([127, 0, 0, 1]))).await;
+            let outcome =
+                openstack_gate(&shared.snapshot(), 0, "web", 80, Some(ip([127, 0, 0, 1]))).await;
             assert_eq!(outcome, OpenStackOutcome::Deny(want));
         }
     }
@@ -1598,7 +1807,8 @@ mod tests {
     #[tokio::test]
     async fn gate_denies_404_when_site_index_is_missing() {
         let shared = state(vec![], vec![]);
-        let outcome = openstack_gate(&shared.snapshot(), 3, "web", 80, Some(ip([127, 0, 0, 1]))).await;
+        let outcome =
+            openstack_gate(&shared.snapshot(), 3, "web", 80, Some(ip([127, 0, 0, 1]))).await;
         assert_eq!(outcome, OpenStackOutcome::Deny(404));
     }
 
@@ -1607,7 +1817,8 @@ mod tests {
         let shared = state(vec![], vec![openstack_site("rent", "rent.do.top")]);
         // Drop the auto-built resolver for this site.
         clear_resolvers(&shared);
-        let outcome = openstack_gate(&shared.snapshot(), 0, "web", 80, Some(ip([127, 0, 0, 1]))).await;
+        let outcome =
+            openstack_gate(&shared.snapshot(), 0, "web", 80, Some(ip([127, 0, 0, 1]))).await;
         assert_eq!(outcome, OpenStackOutcome::Deny(502));
     }
 }

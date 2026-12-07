@@ -10,7 +10,7 @@
 - 程序启动时从配置目录加载站点配置（每站点一个文件）。
 - 两种站点模式：
   - **forward（基础转发）**：精确域名匹配 → 从后端 `IP:port` 列表（可带权重）按负载均衡模式选取后端并代理。
-  - **openstack（全自动模式）**：`{instance_name}-{port}.{base_domain}` 形式域名 → 解析 instance 的 floating/fixed IP → 反向代理到 `{ip}:{port}`；查询结果缓存约 1 天；发现逻辑参照 `xrays-tech/Iris_ssh`。
+  - **openstack（全自动模式）**：`addressing: subdomain`（默认）使用 `{instance_name}-{port}.{base_domain}` 形式域名，`addressing: path` 使用 `http(s)://{base_domain}/{instance|uuid}_{port}/...` → 解析 instance 的 floating/fixed IP → 反向代理到 `{ip}:{port}`；查询结果缓存约 1 天；发现逻辑参照 `xrays-tech/Iris_ssh`。
 - openstack 站点可配置防火墙规则目录（`INSTANCE.role` 文件：开放端口 + 白名单/黑名单 IP）。
 - 支持 `reload` 命令热重载配置，不中断在途连接。
 
@@ -19,7 +19,7 @@
 **做**：
 
 - HTTP/HTTPS 反向代理（TLS 在代理侧终止），HTTP/1.1（含 WebSocket，经 Pingora `proxy` 特性）；经 `ALPN` 协商 HTTP/2。
-- 基于 Host 头 / SNI 的虚拟主机路由：精确匹配 + openstack 子域通配。
+- 基于 Host 头 / SNI 的虚拟主机路由：精确匹配 + openstack 子域通配/子目录寻址。
 - 加权负载均衡 + 健康检查。
 - OpenStack 实例发现（Keystone v3 认证、Nova 查询、缓存、熔断、fail-open）。
 - 防火墙访问控制（端口白名单、客户端 IP 白/黑名单）。
@@ -61,7 +61,7 @@
 ```
 
 - 全进程共享两个监听器：`0.0.0.0:80`（纯 HTTP）与 `0.0.0.0:443`（TLS）。站点不是独立监听器，而是同一监听器内的**虚拟主机路由**（`Host`/SNI → 站点）。这是多站点证书热换与 `reload` 的前提：站点增删只改路由表，不碰监听器。
-- 站点是否启用 HTTPS 由站点配置决定：`https` 关闭的站点只在 80 上可达；`https` 开启的站点需提供证书，443 握手时按 SNI 选择证书——forward 用精确域名；openstack 以 `base_domain` 通配（需 operator 提供 `*.base_domain` 通配证书）。**SNI 无任何站点证书匹配 → 中断 TLS 握手**（TLS 层无法回 HTTP 状态码）；仅当 **TLS 已建立** 且请求 `Host` 命中的站点 `https=false`（或于 SNI 不一致）时返回 HTTP 421（Misdirected Request）。
+- 站点是否启用 HTTPS 由站点配置决定：`https` 关闭的站点只在 80 上可达；`https` 开启的站点需提供证书，443 握手时按 SNI 选择证书——forward 与 `addressing: path` 用精确域名（path 模式只需 `base_domain` 精确证书）；`addressing: subdomain` 以 `base_domain` 通配（需 operator 提供 `*.base_domain` 通配证书）。**SNI 无任何站点证书匹配 → 中断 TLS 握手**（TLS 层无法回 HTTP 状态码）；仅当 **TLS 已建立** 且请求 `Host` 命中的站点 `https=false`（或于 SNI 不一致）时返回 HTTP 421（Misdirected Request）。
 
 ## 4. 核心组件与职责
 
@@ -92,7 +92,8 @@
 
 | 方法 | 作用 |
 |---|---|
-| `request_filter` | 读 `req.host`，规范化后查路由表；非法/未命中 → 直接返回 404；openstack 站点 → 解析 `{instance}-{port}`、ACL 校验（见 `firewall.md`），校验失败返回 403。 |
+| `request_filter` | 读 `req.host` 与 path，规范化后查路由表；非法/未命中 → 直接返回 404；openstack 站点 → 解析 `{instance}-{port}`（subdomain）或 `/{instance}_{port}`（path）、ACL 校验（见 `firewall.md`），校验失败返回 403。 |
+| `upstream_request_filter` | path 模式剥离 `/{instance}_{port}` 前缀并保留查询串；其他模式不改路径。 |
 | `upstream_peer` | 返回 `Box<HttpPeer>`：forward 站点用 `lb.select()`（注入 `ConnectOptions`/`PeerOptions` 端口、超时），openstack 站点用解析出的 `{ip}:{port}`；均为明文 HTTP 上游（`HttpPeer::new(addr, false, "")`），上游超时、重试参数写入 `PeerOptions`。解析失败时经 `fail_to_connect`/错误响应返回 502。 |
 | `fail_to_connect` | 记录日志/指标；按 Pingora 的 `backoff_retry` 示例做有限重试（可配置，默认 1 次）。 |
 | `response_filter` | 注入标准安全头；旁路响应（`INTERNAL_ERROR`/`SHUTDOWN` 等）直接放行。 |
@@ -101,8 +102,8 @@
 ### 4.4 路由表（`routing.rs`）
 
 - 数据：`ArcSwap<RoutingTable>`。
-- 结构：`HashMap<Domain, SiteEntry>`（精确匹配，forward 与 openstack 共用）＋ 各 openstack 站点的 `base_domain` 通配匹配器。
-- 匹配规则（见 `config.md` §5）：先精确、后通配；同 host 可能同时命中时以精确优先；启动校验阶段禁止 base_domain 相互冲突。
+- 结构：`HashMap<Domain, SiteEntry>`（精确匹配，forward 与 openstack 共用）＋ 各 `addressing: subdomain` openstack 站点的 `base_domain` 通配匹配器 ＋ 各 `addressing: path` 站点的精确 `base_domain` 表。
+- 匹配规则（见 `config.md` §8）：先精确、后通配、再 path 前缀；同 host 可能同时命中时以精确优先；启动校验阶段禁止 base_domain 相互冲突。
 - 每请求从 `ArcSwap` 取一次快照原子读，无锁。
 
 ### 4.5 负载均衡（`lb.rs`，仅 forward 站点）
@@ -138,12 +139,13 @@
 
 1. 接受连接；443 则先完成 TLS 握手（SNI 选证书）。
 2. `request_filter`：取 `Host`，规范化。
-3. 路由匹配：`base_domain` 通配命中 → 提取 `instance_name` 与 `port`；格式非法 → 404。
+3. 路由匹配：`addressing: subdomain` 时 `base_domain` 通配命中并提取 `{instance}-{port}`；`addressing: path` 时裸 `base_domain` + 路径首段 `/{instance}_{port}` 命中并计算剥离前缀后的上游路径；格式非法 → 404。
 4. ACL：查 `instance_name.role` → 端口不在 `allowed_ports` → 403；客户端 IP 命中黑名单 → 403；白名单非空且未命中 → 403。
 5. 解析 IP：缓存命中（TTL 1 天）或经 Nova 查询（单飞 + 熔断 + fail-open）得到 `floating_ip`（回退 `fixed_ip`）。
 6. `upstream_peer`：构造 `HttpPeer`，`addr = {ip}:{port}`，明文 HTTP。
-7. Pingora 转发请求/响应；记录指标与访问日志。
-8. 上游失败：`fail_to_connect` 有限重试 + 502。
+7. `upstream_request_filter`：path 模式把请求 URI 改写为剥离前缀后的路径（保留查询串）。
+8. Pingora 转发请求/响应；记录指标与访问日志。
+9. 上游失败：`fail_to_connect` 有限重试 + 502。
 
 ## 6. 模块与代码结构
 

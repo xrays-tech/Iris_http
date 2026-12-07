@@ -10,8 +10,8 @@ mod openstack;
 
 pub use forward::{Backend, BackendTarget, ForwardSite, HealthCheck, HealthKind, LbMode};
 pub use openstack::{
-    load_openstack_envs, AuthConfig, AuthCredentials, NovaConfig, OpenStackConfig, OpenStackEnv,
-    OpenStackSite,
+    load_openstack_envs, Addressing, AuthConfig, AuthCredentials, NovaConfig, OpenStackConfig,
+    OpenStackEnv, OpenStackSite,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -74,7 +74,10 @@ impl fmt::Display for ConfigError {
             }
             Self::Validate(msg) => write!(f, "config validation failed: {msg}"),
             Self::MissingEnv(var) => {
-                write!(f, "missing environment variable '{var}' referenced in config")
+                write!(
+                    f,
+                    "missing environment variable '{var}' referenced in config"
+                )
             }
         }
     }
@@ -160,7 +163,10 @@ pub fn load_config(
         let entry = entry.map_err(|err| {
             ConfigError::Io(std::io::Error::new(
                 err.kind(),
-                format!("failed to read an entry of '{}': {err}", sites_dir.display()),
+                format!(
+                    "failed to read an entry of '{}': {err}",
+                    sites_dir.display()
+                ),
             ))
         })?;
         let path = entry.path();
@@ -203,9 +209,7 @@ pub fn load_config(
             other => {
                 return Err(ConfigError::Parse {
                     file: path.clone(),
-                    msg: format!(
-                        "unknown mode '{other}' (expected 'forward' or 'openstack')"
-                    ),
+                    msg: format!("unknown mode '{other}' (expected 'forward' or 'openstack')"),
                 });
             }
         }

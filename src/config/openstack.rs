@@ -23,12 +23,30 @@ pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 /// Upper bound for `openstack.timeout_secs`: 10 minutes.
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 600;
 
-/// An `openstack` site: wildcard sub-domain match resolved via Nova.
+/// How an `openstack` site addresses instances under its base domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Addressing {
+    /// `{instance}-{port}.{base_domain}` — requires wildcard DNS below the
+    /// base domain.
+    #[default]
+    Subdomain,
+    /// `{base_domain}/{instance}_{port}/...` — only the exact base domain
+    /// needs a DNS record; the instance/port prefix is carried in the path.
+    Path,
+}
+
+/// An `openstack` site: wildcard sub-domain or path-prefix match resolved via
+/// Nova.
 pub struct OpenStackSite {
     /// Unique site identifier.
     pub name: String,
-    /// Root domain; requests of the form `{instance}-{port}.{base_domain}`.
+    /// Root domain; requests of the form `{instance}-{port}.{base_domain}`
+    /// ([`Addressing::Subdomain`]) or `{base_domain}/{instance}_{port}/...`
+    /// ([`Addressing::Path`]).
     pub base_domain: String,
+    /// Which URL form carries the instance and port.
+    pub addressing: Addressing,
     /// Respond on the plain HTTP listener.
     pub http: bool,
     /// Respond on the TLS listener (requires `cert_file` + `key_file`).
@@ -51,6 +69,7 @@ impl fmt::Debug for OpenStackSite {
         f.debug_struct("OpenStackSite")
             .field("name", &self.name)
             .field("base_domain", &self.base_domain)
+            .field("addressing", &self.addressing)
             .field("http", &self.http)
             .field("https", &self.https)
             .field("cert_file", &self.cert_file)
@@ -194,6 +213,8 @@ pub(crate) struct RawOpenStackSite {
     pub(crate) name: String,
     pub(crate) mode: String,
     pub(crate) base_domain: String,
+    #[serde(default)]
+    pub(crate) addressing: Addressing,
     #[serde(default = "super::default_http")]
     pub(crate) http: bool,
     pub(crate) https: bool,
@@ -354,6 +375,7 @@ pub(crate) fn parse(
     Ok(OpenStackSite {
         name: raw.name,
         base_domain,
+        addressing: raw.addressing,
         http: raw.http,
         https: raw.https,
         cert_file,
@@ -444,10 +466,7 @@ pub fn load_openstack_envs(
         let entry = entry.map_err(|err| {
             ConfigError::Io(std::io::Error::new(
                 err.kind(),
-                format!(
-                    "failed to read an entry of '{}': {err}",
-                    envs_dir.display()
-                ),
+                format!("failed to read an entry of '{}': {err}", envs_dir.display()),
             ))
         })?;
         let path = entry.path();
@@ -515,7 +534,8 @@ fn parse_auth(
 
     let credentials = match raw.approach.as_str() {
         "password" => {
-            if raw.application_credential_id.is_some() || raw.application_credential_secret.is_some()
+            if raw.application_credential_id.is_some()
+                || raw.application_credential_secret.is_some()
             {
                 return Err(site_error(
                     file,
@@ -636,8 +656,8 @@ mod tests {
         let env = HashMap::new();
 
         // A zero timeout fails every Nova request instantly; reject it.
-        let err =
-            build_openstack_config(raw(0), "prod", file, &env).expect_err("timeout 0 must be rejected");
+        let err = build_openstack_config(raw(0), "prod", file, &env)
+            .expect_err("timeout 0 must be rejected");
         assert!(matches!(err, ConfigError::Validate(_)), "got {err:?}");
 
         let err = build_openstack_config(raw(601), "prod", file, &env)
@@ -654,4 +674,3 @@ mod tests {
         assert!(build_openstack_config(raw(MAX_TIMEOUT_SECS), "prod", file, &env).is_ok());
     }
 }
-

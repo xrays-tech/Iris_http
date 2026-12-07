@@ -32,11 +32,11 @@ cargo run --bin iris -- run --config-dir <config-root>
 - 热重载：`iris reload --pidfile <pidfile>`（缺省 `/run/iris/iris.pid`）向运行进程发 SIGHUP；配置校验失败保持旧配置生效；`--watch-config` 为可选轮询监视（默认关）。
 - 关闭：SIGTERM 优雅关闭；SIGQUIT/SIGINT 由 Pingora 处理（优雅升级/快速关闭）。
 
-## 验证证据（HEAD 60ca157，2026-10-18）
+## 验证证据（本次 P19 改动，基于 HEAD `98baac9`，2026-12-07）
 
-- `cargo build`：0 warnings / 0 errors。
-- `cargo test`：**360 passed / 0 failed**（lib 254、bin 7、config_load 71、firewall 11、openstack 17）。
-- 端到端（可复现脚本，**8/8 PASS**）：
+- `cargo build --all-targets`：0 warnings / 0 errors。
+- `cargo test`：**390 passed / 0 failed**（lib 278、bin 7、config_load 75、firewall 11、openstack 19）。
+- 端到端（可复现脚本，**9/9 PASS**）：
   - `scripts/e2e/03-forward.sh` — 轮询/加权/随机/ketama 分发、健康检查剔除与恢复、未知域名 404；
   - `scripts/e2e/04-tls.sh` — 按 SNI 选证书（CN/SAN）、ALPN h2、通配 `*.rent.do.top`、未知 SNI 握手失败、421、HTTP/2 200；
   - `scripts/e2e/07-openstack.sh` — mock Keystone/Nova 全流程：200/403（未开放端口、未白名单、黑名单、无 role）/404/502、floating 故障回退 fixed、token 复用 1 次（环境文件 form）；
@@ -44,7 +44,8 @@ cargo run --bin iris -- run --config-dir <config-root>
   - `scripts/e2e/09-health-reload.sh` — 重载后健康检查状态保留（引擎复用，健康后端不被误选）；
   - `scripts/e2e/10-tls-reload.sh` — reload 后新 HTTPS 站点的 SNI 证书即时生效（通配 `*.rent.do.top`）；
   - `scripts/e2e/11-health-reload-new-site.sh` — reload 新增带健康检查的站点即受探针门禁（503 后端不被选中，调参后恢复）；
-  - `scripts/e2e/12-forward-instance.sh` — forward 实例后端（P14-C3）：加权 2:1 分发、name+UUID 混用（UUID 走 show-by-id）、token/缓存/请求合并、解析失败 502、TCP 健康剔除与恢复、热重载移除实例后端。
+  - `scripts/e2e/12-forward-instance.sh` — forward 实例后端（P14-C3）：加权 2:1 分发、name+UUID 混用（UUID 走 show-by-id）、token/缓存/请求合并、解析失败 502、TCP 健康剔除与恢复、热重载移除实例后端；
+  - `scripts/e2e/13-path-addressing.sh` — OpenStack 子目录寻址（P19）：`/{instance|uuid}_{port}/...` 前缀剥离、查询串保留、非法前缀 404、path 站点拒绝通配 Host、防火墙 403、缺失实例 404、HTTPS 精确 base_domain 证书。
 - 所有生产代码（`src/`）无 `unwrap()/expect()/panic!`（测试模块除外，已多次 grep 佐证）。
 
 ## 测试/冒烟工具

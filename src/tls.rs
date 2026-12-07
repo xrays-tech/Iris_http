@@ -30,7 +30,7 @@ use pingora::listeners::TlsAccept;
 use pingora::tls::ext;
 use pingora::tls::ssl::{NameType, SslRef};
 
-use crate::config::Config;
+use crate::config::{Addressing, Config};
 use crate::state::Snapshot;
 
 /// Normalise a TLS SNI value into a certificate-map key.
@@ -72,13 +72,15 @@ impl CertKey {
             format!("site '{site}': https enabled but key_file is not configured")
         })?;
 
-        let cert_pem = std::fs::read(cert_path)
-            .with_context(|| format!("site '{site}': reading cert_file '{}'", cert_path.display()))?;
+        let cert_pem = std::fs::read(cert_path).with_context(|| {
+            format!("site '{site}': reading cert_file '{}'", cert_path.display())
+        })?;
         let key_pem = std::fs::read(key_path)
             .with_context(|| format!("site '{site}': reading key_file '{}'", key_path.display()))?;
 
-        let cert = X509::from_pem(&cert_pem)
-            .with_context(|| format!("site '{site}': parsing cert_file '{}'", cert_path.display()))?;
+        let cert = X509::from_pem(&cert_pem).with_context(|| {
+            format!("site '{site}': parsing cert_file '{}'", cert_path.display())
+        })?;
         let key = PKey::private_key_from_pem(&key_pem)
             .with_context(|| format!("site '{site}': parsing key_file '{}'", key_path.display()))?;
 
@@ -126,8 +128,10 @@ impl SniCertMap {
     /// Build the certificate table from a validated [`Config`].
     ///
     /// Only `https`-enabled sites contribute: forward sites enter `exact`
-    /// (keyed by domain); openstack sites enter `bases` (keyed by `base_domain`,
-    /// requiring an operator-provided `*.base_domain` wildcard certificate).
+    /// (keyed by domain); subdomain-addressed openstack sites enter `bases`
+    /// (keyed by `base_domain`, requiring an operator-provided
+    /// `*.base_domain` wildcard certificate); path-addressed openstack sites
+    /// enter `exact` keyed by the bare `base_domain` (the only host they serve).
     /// A missing or unparseable certificate/key file is an error.
     pub fn from_sites(config: &Config) -> Result<Self> {
         let mut exact = HashMap::with_capacity(config.forward.len());
@@ -155,7 +159,14 @@ impl SniCertMap {
                 &site.name,
             )
             .with_context(|| format!("openstack site '{}'", site.name))?;
-            bases.push((normalize_sni(&site.base_domain), Arc::new(cert)));
+            match site.addressing {
+                Addressing::Subdomain => {
+                    bases.push((normalize_sni(&site.base_domain), Arc::new(cert)));
+                }
+                Addressing::Path => {
+                    exact.insert(normalize_sni(&site.base_domain), Arc::new(cert));
+                }
+            }
         }
 
         // Longest base_domain first; lexicographic tie-break keeps the order
@@ -167,10 +178,12 @@ impl SniCertMap {
 
     /// Select the certificate for `sni`, or `None` when no site matches.
     ///
-    /// Exact (forward) match wins; otherwise the longest `base_domain` that is
-    /// a proper label-suffix of `sni` (openstack wildcard). The bare
-    /// `base_domain` itself does **not** match — `*.base_domain` does not cover
-    /// the apex, and a bare base is not a routable instance host.
+    /// Exact matches win (forward sites and bare base domains of path-addressed
+    /// openstack sites); otherwise the longest `base_domain` that is a proper
+    /// label-suffix of `sni` (subdomain-addressed openstack wildcard). The bare
+    /// `base_domain` itself does **not** match a wildcard base — `*.base_domain`
+    /// does not cover the apex, and a bare base is not a routable instance host
+    /// in subdomain mode.
     pub fn lookup(&self, sni: &str) -> Option<Arc<CertKey>> {
         let name = normalize_sni(sni);
         if name.is_empty() {
@@ -270,7 +283,10 @@ impl TlsAccept for SniCertSource {
         }
     }
 
-    async fn handshake_complete_callback(&self, ssl: &SslRef) -> Option<Arc<dyn Any + Send + Sync>> {
+    async fn handshake_complete_callback(
+        &self,
+        ssl: &SslRef,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
         // Re-read the SNI (still available after the handshake) and expose it to
         // the HTTP layer via the connection digest extension.
         let sni = ssl.servername(NameType::HOST_NAME)?;
@@ -286,7 +302,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::path::PathBuf;
 
-    use crate::config::{Backend, BackendTarget, ForwardSite, LbMode, OpenStackSite};
+    use crate::config::{Addressing, Backend, BackendTarget, ForwardSite, LbMode, OpenStackSite};
 
     const WWW_CERT: &str = "tests/fixtures/certs/www.example.com.crt";
     const WWW_KEY: &str = "tests/fixtures/certs/www.example.com.key";
@@ -315,6 +331,7 @@ mod tests {
         OpenStackSite {
             name: name.to_owned(),
             base_domain: base_domain.to_owned(),
+            addressing: Addressing::Subdomain,
             http: true,
             https,
             cert_file: https.then(|| PathBuf::from(RENT_CERT)),
@@ -348,6 +365,17 @@ mod tests {
         let m = map(vec![], vec![openstack_site("rent", "rent.do.top", true)]);
         let cert = m.lookup("INS001-80.rent.do.top").expect("base hit");
         assert_eq!(cert.site(), "rent");
+    }
+
+    #[test]
+    fn lookup_path_addressed_openstack_uses_exact_base_cert() {
+        let mut site = openstack_site("rent", "rent.do.top", true);
+        site.addressing = Addressing::Path;
+        let m = map(vec![], vec![site]);
+        let cert = m.lookup("rent.do.top").expect("exact base hit");
+        assert_eq!(cert.site(), "rent");
+        // Path mode does not register a wildcard suffix.
+        assert!(m.lookup("ins001-80.rent.do.top").is_none());
     }
 
     #[test]
@@ -421,9 +449,15 @@ mod tests {
         assert_eq!(m.exact.len(), 1, "only the https forward site");
         assert_eq!(m.bases.len(), 1, "only the https openstack site");
         assert!(m.lookup("www.example.com").is_some());
-        assert!(m.lookup("plain.example.com").is_none(), "https-off excluded");
+        assert!(
+            m.lookup("plain.example.com").is_none(),
+            "https-off excluded"
+        );
         assert!(m.lookup("INS001-80.rent.do.top").is_some());
-        assert!(m.lookup("x-80.off.example.net").is_none(), "https-off excluded");
+        assert!(
+            m.lookup("x-80.off.example.net").is_none(),
+            "https-off excluded"
+        );
     }
 
     #[test]

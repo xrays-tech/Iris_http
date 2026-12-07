@@ -9,12 +9,14 @@
 //! 2. Otherwise it scans the openstack `{instance}-{port}.{base_domain}`
 //!    patterns; the first match wins (patterns cannot overlap — P1 guarantees
 //!    that `base_domain`s are mutually non-nested).
-//! 3. No match yields `None`, which callers turn into a 404.
+//! 3. For a path-addressed openstack site, it matches an exact `base_domain`
+//!    plus a `/{instance}_{port}/...` request path.
+//! 4. No match yields `None`, which callers turn into a 404.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::config::Config;
+use crate::config::{Addressing, Config};
 
 /// Which configured site an entry refers to.
 ///
@@ -40,11 +42,32 @@ pub enum RouteTarget {
     OpenStack {
         /// Index into [`Config::openstack`].
         site_idx: usize,
-        /// Instance name extracted from the host prefix.
+        /// Instance name extracted from the host prefix or path prefix.
         instance: String,
-        /// Target port extracted from the host prefix (`1..=65535`).
+        /// Target port extracted from the host or path prefix (`1..=65535`).
         port: u16,
     },
+}
+
+/// A request-path match for a path-addressed openstack site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstancePath {
+    /// Instance name extracted from the first path segment.
+    pub instance: String,
+    /// Target port extracted from the first path segment.
+    pub port: u16,
+    /// Path to forward upstream, with the `/{instance}_{port}` prefix removed.
+    pub upstream_path: String,
+}
+
+/// A matched route plus an optional upstream path rewrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteMatch {
+    /// The site/instance the request routes to.
+    pub target: RouteTarget,
+    /// The rewritten upstream path. `None` means the request path is unchanged
+    /// (forward and subdomain-addressed routes).
+    pub upstream_path: Option<String>,
 }
 
 /// A compiled wildcard matcher for one openstack site's
@@ -67,10 +90,12 @@ impl OpenStackPattern {
     }
 }
 
-/// The compiled routing index: exact domains plus openstack wildcard patterns.
+/// The compiled routing index: exact domains, openstack wildcard patterns and
+/// path-addressed openstack base domains.
 pub struct RoutingTable {
     exact: HashMap<String, SiteKind>,
     openstack_patterns: Vec<OpenStackPattern>,
+    openstack_paths: HashMap<String, usize>,
 }
 
 /// Errors raised while building a [`RoutingTable`].
@@ -93,7 +118,10 @@ impl fmt::Display for RoutingError {
                 write!(f, "duplicate forward domain '{domain}' in routing table")
             }
             Self::DuplicateBaseDomain(base) => {
-                write!(f, "duplicate openstack base_domain '{base}' in routing table")
+                write!(
+                    f,
+                    "duplicate openstack base_domain '{base}' in routing table"
+                )
             }
         }
     }
@@ -102,13 +130,48 @@ impl fmt::Display for RoutingError {
 impl std::error::Error for RoutingError {}
 
 impl RoutingTable {
-    /// Resolve `host` to a [`RouteTarget`].
+    /// Resolve `host` to a [`RouteTarget`] using only host-based addressing.
     ///
     /// `host` MUST already be normalised with [`normalize_host`] (lowercased,
     /// trailing dot stripped, default port removed). Matching order follows
     /// `config.md` §8: exact domains win, then the first matching openstack
     /// wildcard pattern; otherwise `None` (the caller returns 404).
+    ///
+    /// Path-addressed openstack sites are intentionally not routable here; use
+    /// [`RoutingTable::lookup_request`] when the request path is available.
     pub fn lookup(&self, host: &str) -> Option<RouteTarget> {
+        self.lookup_host(host)
+    }
+
+    /// Resolve a full request (normalised `host` plus raw `path`) to a
+    /// [`RouteMatch`].
+    ///
+    /// Host-based routes (forward and subdomain-addressed openstack) keep the
+    /// request path unchanged (`upstream_path: None`). A path-addressed
+    /// openstack site matches only when the host is exactly its `base_domain`
+    /// and the first path segment is `{instance}_{port}`; the returned
+    /// `upstream_path` has that prefix stripped.
+    pub fn lookup_request(&self, host: &str, path: &str) -> Option<RouteMatch> {
+        if let Some(target) = self.lookup_host(host) {
+            return Some(RouteMatch {
+                target,
+                upstream_path: None,
+            });
+        }
+
+        let site_idx = *self.openstack_paths.get(host)?;
+        let parsed = parse_instance_path(path)?;
+        Some(RouteMatch {
+            target: RouteTarget::OpenStack {
+                site_idx,
+                instance: parsed.instance,
+                port: parsed.port,
+            },
+            upstream_path: Some(parsed.upstream_path),
+        })
+    }
+
+    fn lookup_host(&self, host: &str) -> Option<RouteTarget> {
         match self.exact.get(host) {
             Some(SiteKind::Forward(idx)) => return Some(RouteTarget::Forward(*idx)),
             // An openstack `base_domain` never enters the exact table
@@ -148,19 +211,26 @@ impl RoutingTable {
 
         let mut seen_bases: HashSet<&str> = HashSet::with_capacity(cfg.openstack.len());
         let mut openstack_patterns = Vec::with_capacity(cfg.openstack.len());
+        let mut openstack_paths = HashMap::with_capacity(cfg.openstack.len());
         for (site_idx, site) in cfg.openstack.iter().enumerate() {
             if !seen_bases.insert(site.base_domain.as_str()) {
                 continue;
             }
-            openstack_patterns.push(OpenStackPattern {
-                site_idx,
-                base_domain: site.base_domain.clone(),
-            });
+            match site.addressing {
+                Addressing::Subdomain => openstack_patterns.push(OpenStackPattern {
+                    site_idx,
+                    base_domain: site.base_domain.clone(),
+                }),
+                Addressing::Path => {
+                    openstack_paths.insert(site.base_domain.clone(), site_idx);
+                }
+            }
         }
 
         Ok(Self {
             exact,
             openstack_patterns,
+            openstack_paths,
         })
     }
 }
@@ -235,6 +305,45 @@ pub fn parse_instance_host(host: &str, base_domain: &str) -> Option<(String, u16
     Some((instance.to_owned(), port))
 }
 
+/// Parse a raw request path of the form `/{instance}_{port}` or
+/// `/{instance}_{port}/...` into an [`InstancePath`].
+///
+/// The instance label is split at its **last** `_` (instance names and UUIDs
+/// contain hyphens, and names may contain underscores), so
+/// `8-4-4-4-12_8080` yields `("8-4-4-4-12", 8080)`. The label must match the
+/// same `[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?` grammar as host mode.
+/// The prefix is removed from the upstream path: `/ins_80` and `/ins_80/`
+/// forward to `/`, while `/ins_80/api` forwards to `/api`.
+///
+/// Returns `None` for a missing/empty first segment, a missing `_`, an invalid
+/// label, or a port outside `1..=65535`.
+pub fn parse_instance_path(path: &str) -> Option<InstancePath> {
+    let rest = path.strip_prefix('/')?;
+    let (segment, remainder) = match rest.split_once('/') {
+        Some((segment, remainder)) => (segment, remainder),
+        None => (rest, ""),
+    };
+    if segment.is_empty() {
+        return None;
+    }
+
+    let (instance, port_str) = segment.rsplit_once('_')?;
+    if !is_valid_instance_label(instance) {
+        return None;
+    }
+    let port = parse_port(port_str)?;
+
+    Some(InstancePath {
+        instance: instance.to_owned(),
+        port,
+        upstream_path: if remainder.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{remainder}")
+        },
+    })
+}
+
 /// `^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$` — an instance label that may
 /// contain dots, underscores, and hyphens but must start and end alphanumeric.
 fn is_valid_instance_label(label: &str) -> bool {
@@ -265,7 +374,7 @@ fn parse_port(port_str: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ForwardSite, LbMode, OpenStackSite};
+    use crate::config::{Addressing, ForwardSite, LbMode, OpenStackSite};
     use std::collections::HashMap;
 
     // ----- fixtures -----
@@ -289,12 +398,20 @@ mod tests {
         OpenStackSite {
             name: base_domain.to_owned(),
             base_domain: base_domain.to_owned(),
+            addressing: Addressing::Subdomain,
             http: true,
             https: false,
             cert_file: None,
             key_file: None,
             firewall_dir: std::path::PathBuf::from("tests/fixtures/openstack-firewall"),
             openstack_env: "prod".to_owned(),
+        }
+    }
+
+    fn openstack_path(base_domain: &str) -> OpenStackSite {
+        OpenStackSite {
+            addressing: Addressing::Path,
+            ..openstack(base_domain)
         }
     }
 
@@ -461,8 +578,121 @@ mod tests {
             Some(("a_b.c".to_owned(), 8080))
         );
         // Leading/trailing punctuation in the instance is rejected.
-        assert_eq!(parse_instance_host("-x-80.rent.do.top", "rent.do.top"), None);
-        assert_eq!(parse_instance_host("x--80.rent.do.top", "rent.do.top"), None);
+        assert_eq!(
+            parse_instance_host("-x-80.rent.do.top", "rent.do.top"),
+            None
+        );
+        assert_eq!(
+            parse_instance_host("x--80.rent.do.top", "rent.do.top"),
+            None
+        );
+    }
+
+    // ----- parse_instance_path (path addressing) -----
+
+    #[test]
+    fn parse_instance_path_basic() {
+        assert_eq!(
+            parse_instance_path("/ins001_80"),
+            Some(InstancePath {
+                instance: "ins001".to_owned(),
+                port: 80,
+                upstream_path: "/".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_instance_path("/ins001_80/"),
+            Some(InstancePath {
+                instance: "ins001".to_owned(),
+                port: 80,
+                upstream_path: "/".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_instance_path("/ins001_80/api/v1"),
+            Some(InstancePath {
+                instance: "ins001".to_owned(),
+                port: 80,
+                upstream_path: "/api/v1".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_instance_path_splits_at_last_underscore() {
+        assert_eq!(
+            parse_instance_path("/my_app_8080/x"),
+            Some(InstancePath {
+                instance: "my_app".to_owned(),
+                port: 8080,
+                upstream_path: "/x".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_instance_path("/22222222-2222-2222-2222-222222222222_443/"),
+            Some(InstancePath {
+                instance: "22222222-2222-2222-2222-222222222222".to_owned(),
+                port: 443,
+                upstream_path: "/".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_instance_path_rejects_malformed_prefixes() {
+        for path in [
+            "/",
+            "//",
+            "/ins",
+            "/ins_",
+            "/_80",
+            "/ins_0",
+            "/ins_65536",
+            "/ins_abc",
+            "/ins_123456",
+            "/-ins_80",
+            "/ins-_80",
+            "ins_80",
+            "/ins%5F80",
+        ] {
+            assert_eq!(parse_instance_path(path), None, "path={path}");
+        }
+    }
+
+    #[test]
+    fn lookup_request_routes_path_addressed_site() {
+        let cfg = Config {
+            forward: Vec::new(),
+            openstack: vec![openstack_path("rent.do.top")],
+            openstack_envs: HashMap::new(),
+        };
+        let t = RoutingTable::try_from(&cfg).expect("routing table builds");
+
+        assert_eq!(
+            t.lookup_request("rent.do.top", "/my-app_8080/api"),
+            Some(RouteMatch {
+                target: os(0, "my-app", 8080),
+                upstream_path: Some("/api".to_owned()),
+            })
+        );
+        // Subdomain addressing is not active in path mode.
+        assert_eq!(t.lookup("my-app-8080.rent.do.top"), None);
+        assert_eq!(t.lookup("rent.do.top"), None);
+        // Bare base with no instance prefix, or a malformed prefix, is a miss.
+        assert_eq!(t.lookup_request("rent.do.top", "/"), None);
+        assert_eq!(t.lookup_request("rent.do.top", "/nope"), None);
+    }
+
+    #[test]
+    fn lookup_request_keeps_subdomain_paths_unchanged() {
+        let t = table(&[], &["rent.do.top"]);
+        assert_eq!(
+            t.lookup_request("my-app-8080.rent.do.top", "/api?x=1"),
+            Some(RouteMatch {
+                target: os(0, "my-app", 8080),
+                upstream_path: None,
+            })
+        );
     }
 
     // ----- lookup (plan/05) -----
@@ -541,6 +771,7 @@ mod tests {
                 site_idx: 0,
                 base_domain: "rent.do.top".to_owned(),
             }],
+            openstack_paths: HashMap::new(),
         };
         assert_eq!(t.lookup("rent.do.top"), None);
         assert_eq!(t.lookup("ins-80.rent.do.top"), Some(os(0, "ins", 80)));

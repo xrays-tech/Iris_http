@@ -2,7 +2,7 @@
 
 基于 **Rust + Pingora** 的 HTTP/HTTPS 反向代理，支持精确域名的基本转发与 OpenStack 全自动实例发现两种站点模式，配置热重载、按 SNI 的多站点 TLS（含 HTTP/2）与进程内防火墙。
 
-> 状态：**已实现并验证**（P0–P8 分阶段 TDD，含一次全量 code-review 与修复；P14 增加独立 OpenStack 环境文件 + forward 按实例名/UUID 后端）。`cargo test` **360 passed**，8 个端到端脚本全部通过。详见下方「验证证据」。
+> 状态：**已实现并验证**（P0–P8 分阶段 TDD，含一次全量 code-review 与修复；P14 增加独立 OpenStack 环境文件 + forward 按实例名/UUID 后端；P19 增加 OpenStack 子目录寻址）。`cargo test` **390 passed**，9 个端到端脚本全部通过。详见下方「验证证据」。
 
 ## 功能
 
@@ -10,11 +10,10 @@
   - **forward**：精确域名匹配 → 后端列表（可加权）→ 负载均衡
     （`round_robin` / `weighted_round_robin` / `random` / `ketama`），支持 TCP/HTTP 健康检查，宕机后端自动剔除。
     后端可为字面 `IP:port`（`addr`），**也可为 OpenStack 实例名或 UUID**（`instance` + 显式 `port`，站点级 `openstack_env` 引用一个环境），二者可在同一站点内混用；实例后端复用完整发现链路（解析、缓存、熔断、fail-open；相同实例的并发请求只向上游查询一次）。
-  - **openstack**：全自动发现。域名形如 `{instance}-{port}.base_domain`（如 `INS001-80.rent.do.top`），
-    经 Keystone v3 认证 + Nova 2.1 全局查询实例的 floating/fixed IP，反向代理到 `IP:port`；结果缓存约 1 天，
+  - **openstack**：全自动发现。默认 `addressing: subdomain`，域名形如 `{instance}-{port}.base_domain`（如 `INS001-80.rent.do.top`）；也可设置 `addressing: path`，使用 `http(s)://base_domain/{instance|uuid}_{port}/...`（无需泛域名 DNS）。两种形态都经 Keystone v3 认证 + Nova 2.1 全局查询实例的 floating/fixed IP，反向代理到 `IP:port`；结果缓存约 1 天，
     相同实例的并发访问合并为一次上游查询；另带熔断与 fail-open（上游故障时用最近一次成功结果继续服务）。
 - **独立 OpenStack 环境**：控制面配置从站点文件独立为 `<config-dir>/openstack/<env-name>.yaml`，站点按名引用（`openstack_env`）；**每环境一个 resolver + 一份缓存**，被任意多个 openstack 站点与 forward 实例池共享。
-- **HTTPS / SNI**：共享 `0.0.0.0:443` 单监听，按 SNI 选择证书（forward 精确匹配；openstack 通配 `*.base_domain`），
+- **HTTPS / SNI**：共享 `0.0.0.0:443` 单监听，按 SNI 选择证书（forward 与 path 模式精确匹配 `base_domain`；subdomain 模式通配 `*.base_domain`），
   ALPN 协商 HTTP/2；证书可随热重载无停机轮换。
 - **防火墙**：可选 `firewall_dir` 下的 `INSTANCE.role` 规则（开放端口 + IP 白/黑名单，支持 CIDR），默认拒绝；403 不泄露细节。
 - **热重载**：`iris reload`（SIGHUP，进程内原子快照换装）、URL 与请求零中断；配置校验失败保持旧配置。
@@ -117,6 +116,23 @@ firewall_dir: /etc/iris/firewall/rent         # 可选；实例名.role 规则�
 openstack_env: prod                           # 引用 <config-root>/openstack/prod.yaml（必填）
 ```
 
+若域名服务商不支持二级域名下的泛解析，可改为子目录寻址（`addressing: path`）：
+
+```yaml
+name: rent-path
+mode: openstack
+base_domain: rent.do.top
+addressing: path                              # 默认 subdomain
+http: true
+https: true
+cert_file: /etc/iris/certs/rent.do.top.crt    # 精确覆盖 rent.do.top 即可
+key_file: /etc/iris/certs/rent.do.top.key
+firewall_dir: /etc/iris/firewall/rent
+openstack_env: prod
+```
+
+访问 `http(s)://rent.do.top/INS001_8080/api` 会剥离 `/{instance}_{port}` 前缀，转发到实例 `INS001` 的 `8080` 端口，上游路径为 `/api`；`/INS001_8080/` 转发为 `/`。实例名与 UUID 均可用（`/8-4-4-4-12_8080/`）。
+
 ### 防火墙 role 示例
 
 `firewall_dir/INS001.role`（文件名 = 实例名）：
@@ -165,14 +181,14 @@ src/
   reload.rs          # apply_new_config + SIGHUP ReloadService + 指标
   openstack/         # mod/auth/nova/cache：Keystone、Nova 2.1（名称/UUID show-by-id）、缓存/请求合并/熔断/fail-open；build_env_resolvers（键=环境名）
 scripts/
-  e2e/*.sh           # 8 个可复现端到端（forward/tls/openstack/reload/health-reload/tls-reload/new-site-health/forward-instance）
+  e2e/*.sh           # 9 个可复现端到端（forward/tls/openstack/reload/health-reload/tls-reload/new-site-health/forward-instance/path-addressing）
   mock_openstack.py  # Keystone/Nova 契约 mock
   gen-test-certs.sh  # 自签测试证书生成
 tests/
   stubs/upstream.py  # 可配置 HTTP 上游桩
 ```
 
-**验证证据（HEAD `bc7dcd4`，2026-10-18）**：`cargo build` 0 warnings；`cargo test` 360 passed / 0 failed（lib 254、bin 7、config_load 71、firewall 11、openstack 17）；`scripts/e2e/` 8/8 通过（含新增 `12-forward-instance.sh`）；生产代码零 `unwrap/expect/panic`。
+**验证证据（本次 P19 改动，基于 HEAD `98baac9`，2026-12-07）**：`cargo build --all-targets` 0 warnings；`cargo test` 390 passed / 0 failed（lib 278、bin 7、config_load 75、firewall 11、openstack 19）；`scripts/e2e/` 9/9 通过（含新增 `13-path-addressing.sh`）；生产代码零 `unwrap/expect/panic`。
 
 ## Acknowledgements
 

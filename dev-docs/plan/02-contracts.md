@@ -25,8 +25,10 @@ pub struct HealthCheck { pub kind: HealthKind, pub http_path: Option<String>,
 pub enum HealthKind { Tcp, Http }
 // OpenStack 环境独立化：<config-dir>/openstack/<env-name>.yaml（文件 stem=环境名，全局唯一）。
 // 站点不再内嵌 openstack{} 块，只按名引用环境；forward instance 后端与 openstack 站点共用同一环境 resolver/缓存。
+pub enum Addressing { Subdomain, Path }                              // 默认 Subdomain；Path=/{instance|uuid}_{port}/...
 pub struct OpenStackSite {
-    pub name: String, pub base_domain: String, pub http: bool, pub https: bool,
+    pub name: String, pub base_domain: String, pub addressing: Addressing,
+    pub http: bool, pub https: bool,
     pub cert_file: Option<PathBuf>, pub key_file: Option<PathBuf>,
     pub firewall_dir: PathBuf, pub openstack_env: String,           // firewall_dir 必填（P16）；openstack_env 必填，引用 openstack_envs
 }
@@ -49,13 +51,21 @@ pub fn load_config(sites_dir: &Path, envs_dir: &Path, env: &HashMap<String,Strin
 // env 参数供注入测试：生产传 std::env::vars 收集结果。
 
 // src/routing.rs
-pub struct RoutingTable { exact: HashMap<String, SiteKind>, openstack_patterns: Vec<OpenStackPattern> }
+pub struct RoutingTable { exact: HashMap<String, SiteKind>,
+                          openstack_patterns: Vec<OpenStackPattern>,
+                          openstack_paths: HashMap<String, usize> }   // base_domain -> site_idx（addressing:path）
 pub enum SiteKind { Forward(usize), OpenStack(usize) }               // 索引进 Config
 pub struct OpenStackPattern { pub site_idx: usize, pub base_domain: String } // regex 编译后字段私有
 pub enum RouteTarget { Forward(usize), OpenStack { site_idx: usize, instance: String, port: u16 } }
-pub fn normalize_host(host: &str) -> String;                        // 小写、去尾点、去缺省端口(:80/:443)，非缺省端口保留
+pub struct InstancePath { pub instance: String, pub port: u16, pub upstream_path: String }
+pub struct RouteMatch { pub target: RouteTarget, pub upstream_path: Option<String> }
+pub fn normalize_host(host: &str) -> String;                        // 小写、去尾点、剥离任意合法端口 :1..=65535
 pub fn parse_instance_host(prefix_suffix: &str, base_domain: &str) -> Option<(String, u16)>;
-pub impl RoutingTable { pub fn lookup(&self, host: &str) -> Option<RouteTarget>; }
+pub fn parse_instance_path(path: &str) -> Option<InstancePath>;     // /{instance}_{port}[/...] -> 剥离前缀路径
+pub impl RoutingTable {
+    pub fn lookup(&self, host: &str) -> Option<RouteTarget>;         // 仅 host 寻址（subdomain+forward）
+    pub fn lookup_request(&self, host: &str, path: &str) -> Option<RouteMatch>; // + addressing:path
+}
 
 // src/firewall.rs
 pub struct FirewallTable { roles: HashMap<String, RoleRules> }      // 字段私有
@@ -135,13 +145,17 @@ pub fn instance_health_service(snapshot: Arc<ArcSwap<Snapshot>>) -> impl Backgro
 pub struct Ctx { pub route: Option<RouteTarget>, pub upstream: Option<SocketAddr>,
                  pub site: Option<String>, pub instance: Option<String>,
                  pub snapshot: Option<Arc<Snapshot>>,                 // FIX #3：request_filter 取一次快照，后续 filter 复用
+                 pub upstream_path: Option<String>,                   // addressing:path 剥离前缀后的上游 URI 路径
                  /* additive（forward instance 池）：本请求最后一次选择与解析现场——fail_to_connect
                     必须对【同一个 pick】回退 fixed 重试一次，不得重新 select（防换实例）；Ctx 每请求新建，无跨请求污染 */
                  pub pool_pick: Option<PoolPick>, pub resolved: Option<ResolvedInstance> }
 pub struct IrisProxy { pub shared: Arc<SharedState> }                 // SharedState 见 src/state.rs
+// decide_request(snapshot, host, path) -> (RouteDecision, Option<upstream_path>)；
+// upstream_path 由 upstream_request_filter 应用（保留 query）。
 // select_backend(snapshot, site, client_ip) -> Option<PoolPick>（forward；Static→lb.select，Instance→pool.select）
 
-// src/tls.rs — 证书映射：forward 站点(https) 进 exact；openstack 站点(https) 进 bases（需通配证书 *.base_domain）
+// src/tls.rs — 证书映射：forward 站点(https) 进 exact；openstack subdomain 站点(https) 进 bases（需通配证书 *.base_domain）；
+//               openstack addressing:path 站点(https) 进 exact（仅需 base_domain 精确证书）
 pub struct SniCertMap { exact: HashMap<String, Arc<CertKey>>, bases: Vec<(String, Arc<CertKey>)> }
 // ⚠签名更新（FIX #1）：SniCertSource 读取与 proxy/reload 同一个 ArcSwap<Snapshot>（无独立证书存储），
 // 因此 reload 新增/轮换的证书在下次握手即生效。
